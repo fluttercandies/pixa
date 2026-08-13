@@ -6,6 +6,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 concurrency:
   group: pixa-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -16,6 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
@@ -56,6 +61,8 @@ jobs:
             platform: windows
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
@@ -87,7 +94,9 @@ jobs:
       - name: Test
         run: melos run test
       - name: Platform self-check
-        run: dart run tool/pixa_platform_self_check.dart --output=build/reports/pixa_platform_self_check_${{ matrix.platform }}.json
+        run: dart run tool/pixa_platform_self_check.dart --output=build/reports/pixa_platform_self_check_$PLATFORM.json
+        env:
+          PLATFORM: ${{ matrix.platform }}
       - name: Upload platform self-check
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -99,6 +108,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
       - name: Install Rust stable
         run: |
           rustup toolchain install stable --profile minimal --component clippy --component rustfmt
@@ -119,6 +130,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
@@ -139,14 +152,18 @@ jobs:
           --capture-only
           --evidence-output=build/reports/pixa_benchmark_baseline.json
           --output=build/reports/pixa_benchmark_baseline.md
-          --require-git-commit=${{ github.sha }}
+          --require-git-commit=$GIT_SHA
+        env:
+          GIT_SHA: ${{ github.sha }}
       - name: Capture and validate full benchmark current run
         run: >-
           dart run tool/pixa_benchmark_report.dart
           --baseline=build/reports/pixa_benchmark_baseline.json
           --evidence-output=build/reports/pixa_benchmark_current.json
           --output=build/reports/pixa_benchmark_report.md
-          --require-git-commit=${{ github.sha }}
+          --require-git-commit=$GIT_SHA
+        env:
+          GIT_SHA: ${{ github.sha }}
       - name: Upload full benchmark evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -167,6 +184,8 @@ jobs:
       - android-cockpit
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
@@ -187,7 +206,9 @@ jobs:
           --require-platforms=android,ios,linux,macos,windows
           --require-run-mode=integration-test
           --require-native-modules=jpeg-turbo-roi,webp-roi
-          --require-git-commit=${{ github.sha }}
+          --require-git-commit=$GIT_SHA
+        env:
+          GIT_SHA: ${{ github.sha }}
 
   android-cockpit:
     name: Android gallery Cockpit
@@ -197,6 +218,8 @@ jobs:
       PIXA_ANDROID_COCKPIT_PREBUILT_APK: examples/pixa_gallery/build/app/outputs/flutter-apk/app-debug.apk
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
@@ -280,6 +303,8 @@ jobs:
             rust-targets: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
@@ -289,7 +314,9 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy --component rustfmt
           rustup default stable
-          rustup target add ${{ matrix.rust-targets }} --toolchain stable
+          rustup target add "$RUST_TARGETS" --toolchain stable
+        env:
+          RUST_TARGETS: ${{ matrix.rust-targets }}
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
         run: |
@@ -383,10 +410,10 @@ jobs:
           echo "PIXA_IOS_SIMULATOR_ID=$device_id" >> "$GITHUB_ENV"
       - name: Build and run iOS simulator platform probe
         if: matrix.platform == 'ios'
-        run: dart run tool/pixa_platform_build.dart --platform=ios --enable-native-roi --run-self-check --device=${{ env.PIXA_IOS_SIMULATOR_ID }} --device-kind=simulator --connection=local --signing=debug --report-output=build/reports/pixa_platform_probe_self_check_ios.json
+        run: dart run tool/pixa_platform_build.dart --platform=ios --enable-native-roi --run-self-check --device=$PIXA_IOS_SIMULATOR_ID --device-kind=simulator --connection=local --signing=debug --report-output=build/reports/pixa_platform_probe_self_check_ios.json
       - name: Run iOS simulator gallery cockpit acceptance
         if: matrix.platform == 'ios'
-        run: dart run tool/pixa_gallery_cockpit_acceptance.dart --platform=ios --device-id=${{ env.PIXA_IOS_SIMULATOR_ID }} --output-root=build/reports/pixa_gallery_cockpit_ios
+        run: dart run tool/pixa_gallery_cockpit_acceptance.dart --platform=ios --device-id=$PIXA_IOS_SIMULATOR_ID --output-root=build/reports/pixa_gallery_cockpit_ios
       - name: Build and run Linux platform probe
         if: matrix.platform == 'linux'
         run: xvfb-run -a dart run tool/pixa_platform_build.dart --platform=linux --enable-native-roi --run-self-check --report-output=build/reports/pixa_platform_probe_self_check_linux.json --device-kind=desktop --connection=local --signing=not-applicable
@@ -395,10 +422,14 @@ jobs:
         run: xvfb-run -a dart run tool/pixa_gallery_cockpit_acceptance.dart --platform=linux --device-id=linux --output-root=build/reports/pixa_gallery_cockpit_linux
       - name: Build and run desktop platform probe
         if: matrix.platform == 'macos' || matrix.platform == 'windows'
-        run: dart run tool/pixa_platform_build.dart --platform=${{ matrix.platform }} --enable-native-roi --run-self-check --report-output=build/reports/pixa_platform_probe_self_check_${{ matrix.platform }}.json --device-kind=desktop --connection=local --signing=not-applicable
+        run: dart run tool/pixa_platform_build.dart --platform=$PLATFORM --enable-native-roi --run-self-check --report-output=build/reports/pixa_platform_probe_self_check_$PLATFORM.json --device-kind=desktop --connection=local --signing=not-applicable
+        env:
+          PLATFORM: ${{ matrix.platform }}
       - name: Run desktop gallery cockpit acceptance
         if: matrix.platform == 'macos' || matrix.platform == 'windows'
-        run: dart run tool/pixa_gallery_cockpit_acceptance.dart --platform=${{ matrix.platform }} --device-id=${{ matrix.platform }} --output-root=build/reports/pixa_gallery_cockpit_${{ matrix.platform }}
+        run: dart run tool/pixa_gallery_cockpit_acceptance.dart --platform=$PLATFORM --device-id=$PLATFORM --output-root=build/reports/pixa_gallery_cockpit_$PLATFORM
+        env:
+          PLATFORM: ${{ matrix.platform }}
       - name: Upload desktop platform probe self-check
         if: always() && (matrix.platform == 'linux' || matrix.platform == 'macos' || matrix.platform == 'windows')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
