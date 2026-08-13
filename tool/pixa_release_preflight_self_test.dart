@@ -321,8 +321,12 @@ void _pinsCiActionsAndTracksRustStable() {
     'CI should not pin the package to one Rust release',
   );
   _expect(
-    workflow.contains(r'--require-git-commit=${{ github.sha }}'),
+    workflow.contains('--require-git-commit=\$GIT_SHA'),
     'CI must reject platform evidence from any non-current commit',
+  );
+  _expect(
+    workflow.contains('GIT_SHA: \${{ github.sha }}'),
+    'CI must bind GIT_SHA to the current commit',
   );
   for (final String benchmarkToken in <String>[
     'benchmark-evidence:',
