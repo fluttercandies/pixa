@@ -16,6 +16,26 @@ final class PixaDecodedProgressListener {
   final void Function(PixaProgress progress) callback;
 }
 
+/// One active stream registration in the decoded progress registry.
+final class PixaDecodedProgressSubscription {
+  PixaDecodedProgressSubscription._(this._registry, this._entry);
+
+  PixaDecodedProgressRegistry? _registry;
+  _TrackedProgressListener? _entry;
+
+  /// Releases this stream registration once.
+  void dispose() {
+    final PixaDecodedProgressRegistry? registry = _registry;
+    final _TrackedProgressListener? entry = _entry;
+    if (registry == null || entry == null) {
+      return;
+    }
+    _registry = null;
+    _entry = null;
+    registry._release(entry);
+  }
+}
+
 /// Fans progress out without strongly retaining providers or callbacks.
 final class PixaDecodedProgressRegistry {
   /// Creates a weak progress registry.
@@ -28,7 +48,7 @@ final class PixaDecodedProgressRegistry {
       <Object, LinkedHashSet<_TrackedProgressListener>>{};
 
   /// Tracks one consumer for an equal decoded cache identity.
-  void track({
+  PixaDecodedProgressSubscription track({
     required Object key,
     required PixaDecodedProgressListener listener,
   }) {
@@ -42,16 +62,19 @@ final class PixaDecodedProgressRegistry {
         continue;
       }
       if (identical(existing, listener)) {
-        return;
+        entry.retainCount += 1;
+        return PixaDecodedProgressSubscription._(this, entry);
       }
     }
 
     final _TrackedProgressListener entry = _TrackedProgressListener(
       key: key,
       listener: WeakReference<PixaDecodedProgressListener>(listener),
+      retainCount: 1,
     );
     listeners.add(entry);
     _finalizer.attach(listener, entry, detach: entry);
+    return PixaDecodedProgressSubscription._(this, entry);
   }
 
   /// Delivers progress to every live consumer sharing [key].
@@ -80,6 +103,16 @@ final class PixaDecodedProgressRegistry {
     _remove(entry, detachFinalizer: false);
   }
 
+  void _release(_TrackedProgressListener entry) {
+    if (entry.retainCount <= 0) {
+      return;
+    }
+    entry.retainCount -= 1;
+    if (entry.retainCount == 0) {
+      _remove(entry);
+    }
+  }
+
   void _remove(_TrackedProgressListener entry, {bool detachFinalizer = true}) {
     final LinkedHashSet<_TrackedProgressListener>? listeners =
         _listenersByKey[entry.key];
@@ -96,8 +129,13 @@ final class PixaDecodedProgressRegistry {
 }
 
 final class _TrackedProgressListener {
-  const _TrackedProgressListener({required this.key, required this.listener});
+  _TrackedProgressListener({
+    required this.key,
+    required this.listener,
+    required this.retainCount,
+  });
 
   final Object key;
   final WeakReference<PixaDecodedProgressListener> listener;
+  int retainCount;
 }

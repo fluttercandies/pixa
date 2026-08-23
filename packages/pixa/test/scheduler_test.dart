@@ -1501,6 +1501,110 @@ void main() {
     expect(selected.attributes['candidateIndex'], 1);
     expect(selected.attributes['sourceLabel'], 'custom:secondary');
   });
+
+  test(
+    'priority promotion uses the original multi-source request identity',
+    () async {
+      final Directory cacheRoot = await Directory.systemTemp.createTemp(
+        'pixa-multi-source-promotion-',
+      );
+      addTearDown(() => cacheRoot.delete(recursive: true));
+      final Completer<Uint8List> blockerBytes = Completer<Uint8List>();
+      final Completer<void> blockerStarted = Completer<void>();
+      final Completer<String> secondStarted = Completer<String>();
+      var startEvents = 0;
+      final PixaPipeline pipeline = PixaPipeline(
+        cacheRootPath: cacheRoot.path,
+        maxConcurrentRuntimeLoads: 1,
+        observers: <PixaObserver>[
+          PixaCallbackObserver((PixaEvent event) {
+            if (event.name != 'scheduler.start') {
+              return;
+            }
+            startEvents += 1;
+            if (startEvents == 2 && !secondStarted.isCompleted) {
+              secondStarted.complete(event.request!.sourceLabel);
+            }
+          }),
+        ],
+      );
+      final PixaPipelineHandle blockerHandle = pipeline.startLoad(
+        PixaRequest(
+          source: PixaSource.custom('multi-source-promotion-blocker', () {
+            blockerStarted.complete();
+            return blockerBytes.future;
+          }),
+          cachePolicy: const PixaCachePolicy.noStore(),
+        ),
+      );
+      await blockerStarted.future.timeout(const Duration(seconds: 5));
+
+      final PixaSource primary = PixaSource.custom(
+        'multi-source-promotion-primary',
+        () async => throw StateError('primary cache entry must be used'),
+      );
+      final PixaSource secondary = PixaSource.custom(
+        'multi-source-promotion-secondary',
+        () async => throw StateError('secondary cache entry must be used'),
+      );
+      final PixaRequest request = PixaRequest(
+        source: primary,
+        sources: <PixaSource>[secondary],
+        priority: PixaPriority.low,
+      );
+      final PixaRuntimeDiskCache diskCache = PixaRuntimeDiskCache(
+        rootPath: cacheRoot.path,
+      );
+      expect(
+        diskCache.write(
+          namespace: request.cacheNamespace,
+          key: PixaRequest(source: secondary).encodedCacheKey,
+          bytes: _minimalGif(),
+        ),
+        isTrue,
+      );
+      final PixaPipelineHandle targetHandle = pipeline.startLoad(request);
+      final PixaPipelineHandle normalHandle = pipeline.startLoad(
+        PixaRequest(
+          source: PixaSource.custom(
+            'multi-source-promotion-normal',
+            () async => _minimalGif(),
+          ),
+          cachePolicy: const PixaCachePolicy.noStore(),
+          priority: PixaPriority.normal,
+        ),
+      );
+
+      expect(
+        diskCache.write(
+          namespace: request.cacheNamespace,
+          key: PixaRequest(source: primary).encodedCacheKey,
+          bytes: _minimalGif(),
+        ),
+        isTrue,
+      );
+      expect(
+        pipeline.promotePriority(
+          request.copyWith(priority: PixaPriority.immediate),
+        ),
+        isTrue,
+      );
+
+      blockerBytes.complete(_minimalGif());
+      final String started = await secondStarted.future.timeout(
+        const Duration(seconds: 5),
+      );
+      expect(started, 'custom:multi-source-promotion-secondary');
+
+      targetHandle.cancel();
+      normalHandle.cancel();
+      await Future.wait<void>(<Future<void>>[
+        _drainHandle(blockerHandle),
+        _drainHandle(targetHandle),
+        _drainHandle(normalHandle),
+      ]);
+    },
+  );
 }
 
 final class _DartFetcherDescriptor implements PixaDartFetcherDescriptor {

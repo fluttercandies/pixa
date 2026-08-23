@@ -8,6 +8,7 @@ import '../failure.dart';
 import '../provider.dart';
 import '../progress.dart';
 import '../request.dart';
+import '../request_load_policy.dart';
 import '../source.dart';
 import 'pixa_scroll_coordinator.dart';
 
@@ -773,6 +774,7 @@ final class _PixaImageState extends State<PixaImage> {
   PixaScrollDeferRegistration? _scrollDeferRegistration;
   PixaLoadState? _pendingControllerState;
   PixaController? _pendingControllerTarget;
+  PixaProvider? _pendingControllerProvider;
   bool _ownsController = false;
   bool _pressed = false;
   bool _visibilityUpdateScheduled = false;
@@ -781,12 +783,14 @@ final class _PixaImageState extends State<PixaImage> {
   bool _hasPrimaryFrame = false;
   PixaProvider? _cachedProvider;
   PixaProvider? _failedProvider;
-  PixaRequest? _cachedProviderSourceRequest;
   PixaRequest? _cachedProviderRequest;
+  PixaRequestLoadPolicyKey? _cachedProviderLoadPolicy;
   PixaAnimationController? _cachedAnimationController;
   PixaAnimationOptions? _cachedAnimationOptions;
   int? _cachedProviderGeneration;
   bool? _cachedProviderNeedsProgress;
+  PixaPriority? _cachedProviderPriority;
+  int _imageStreamRevision = 0;
 
   @override
   void initState() {
@@ -807,6 +811,7 @@ final class _PixaImageState extends State<PixaImage> {
     if (oldWidget.controller != widget.controller) {
       _pendingControllerState = null;
       _pendingControllerTarget = null;
+      _pendingControllerProvider = null;
       _detachController();
       _attachController(widget.controller);
     }
@@ -823,6 +828,7 @@ final class _PixaImageState extends State<PixaImage> {
     }
     _pendingControllerState = null;
     _pendingControllerTarget = null;
+    _pendingControllerProvider = null;
     _detachController();
     super.dispose();
   }
@@ -863,6 +869,7 @@ final class _PixaImageState extends State<PixaImage> {
       return _buildDeferredSurface(context, request);
     }
     Widget image = Image(
+      key: ValueKey<int>(_imageStreamRevision),
       image: provider,
       width: widget.width,
       height: widget.height,
@@ -1001,35 +1008,48 @@ final class _PixaImageState extends State<PixaImage> {
   PixaProvider _providerFor(PixaRequest request) {
     final bool needsProgress = _needsProgressCallback;
     final int generation = _controller.generation;
+    final PixaRequestLoadPolicyKey loadPolicy =
+        PixaRequestLoadPolicyKey.fromRequest(request);
     final PixaAnimationController? animationController =
         widget.animationController;
     final PixaAnimationOptions animationOptions = widget.animationOptions;
+    final PixaAnimationOptions? animationIdentity = animationController == null
+        ? null
+        : animationOptions;
     final PixaProvider? cached = _cachedProvider;
     if (cached != null &&
-        identical(_cachedProviderSourceRequest, widget.request) &&
         _cachedProviderRequest == request &&
+        _cachedProviderLoadPolicy == loadPolicy &&
         _cachedProviderGeneration == generation &&
         _cachedProviderNeedsProgress == needsProgress &&
+        _cachedProviderPriority == request.priority &&
         identical(_cachedAnimationController, animationController) &&
-        _cachedAnimationOptions == animationOptions) {
+        _cachedAnimationOptions == animationIdentity) {
       return cached;
     }
-    final PixaProvider provider = PixaProvider(
+    late final PixaProvider provider;
+    provider = PixaProvider(
       request: request,
       generation: generation,
-      onProgress: needsProgress ? _handleProgress : null,
+      onProgress: needsProgress
+          ? (PixaProgress progress) => _handleProgress(provider, progress)
+          : null,
       animationController: animationController,
       animationOptions: animationOptions,
     );
+    if (cached != null && cached == provider) {
+      _imageStreamRevision += 1;
+    }
     _hasPrimaryFrame = false;
     _failedProvider = null;
     _cachedProvider = provider;
-    _cachedProviderSourceRequest = widget.request;
     _cachedProviderRequest = request;
+    _cachedProviderLoadPolicy = loadPolicy;
     _cachedProviderGeneration = generation;
     _cachedProviderNeedsProgress = needsProgress;
+    _cachedProviderPriority = request.priority;
     _cachedAnimationController = animationController;
-    _cachedAnimationOptions = animationOptions;
+    _cachedAnimationOptions = animationIdentity;
     return provider;
   }
 
@@ -1333,13 +1353,20 @@ final class _PixaImageState extends State<PixaImage> {
     return isVisible && state is! PixaCancelled;
   }
 
-  void _setControllerState(PixaLoadState state) {
+  void _setControllerState(
+    PixaLoadState state, {
+    PixaProvider? sourceProvider,
+  }) {
+    if (sourceProvider != null && !identical(sourceProvider, _cachedProvider)) {
+      return;
+    }
     final PixaLoadState? pendingState = _pendingControllerState;
     if (_isSameLoadState(pendingState ?? _controller.state, state)) {
       return;
     }
     _pendingControllerState = state;
     _pendingControllerTarget = _controller;
+    _pendingControllerProvider = sourceProvider;
     if (_controllerStateUpdateScheduled) {
       return;
     }
@@ -1348,22 +1375,28 @@ final class _PixaImageState extends State<PixaImage> {
       _controllerStateUpdateScheduled = false;
       final PixaLoadState? next = _pendingControllerState;
       final PixaController? target = _pendingControllerTarget;
+      final PixaProvider? source = _pendingControllerProvider;
       _pendingControllerState = null;
       _pendingControllerTarget = null;
+      _pendingControllerProvider = null;
       if (mounted &&
           next != null &&
           target != null &&
-          identical(target, _controller)) {
+          identical(target, _controller) &&
+          (source == null || identical(source, _cachedProvider))) {
         target.setState(next);
       }
     });
   }
 
-  void _handleProgress(PixaProgress progress) {
+  void _handleProgress(PixaProvider provider, PixaProgress progress) {
     if (!_publishesProgress(progress)) {
       return;
     }
-    _setControllerState(PixaLoading(progress: progress));
+    _setControllerState(
+      PixaLoading(progress: progress),
+      sourceProvider: provider,
+    );
   }
 
   bool get _needsProgressCallback =>

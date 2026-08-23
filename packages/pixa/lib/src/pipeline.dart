@@ -17,6 +17,7 @@ import 'observer.dart';
 import 'progress.dart';
 import 'redaction.dart';
 import 'request.dart';
+import 'request_load_policy.dart';
 import 'registry.dart';
 import 'scheduler_stats.dart';
 import 'source.dart';
@@ -99,6 +100,12 @@ final class PixaPipeline {
   final Map<int, int> _progressEventCounters = <int, int>{};
   final Map<_InflightRuntimeLoadKey, _InflightRuntimeLoad> _inflight =
       <_InflightRuntimeLoadKey, _InflightRuntimeLoad>{};
+  final Map<_InflightRuntimeLoadKey, Set<_InflightRuntimeLoad>>
+  _inflightByPromotionAlias =
+      <_InflightRuntimeLoadKey, Set<_InflightRuntimeLoad>>{};
+  final Map<_InflightRuntimeLoadKey, _PendingPriorityPromotion>
+  _pendingPriorityPromotions =
+      <_InflightRuntimeLoadKey, _PendingPriorityPromotion>{};
   final _PriorityInflightQueue _queue = _PriorityInflightQueue();
   final Map<String, int> _activePlatformCalls = <String, int>{};
   final Map<String, ListQueue<Completer<void>>> _queuedPlatformCalls =
@@ -119,6 +126,8 @@ final class PixaPipeline {
       request,
       requestId,
     );
+    final _InflightRuntimeLoadKey promotionAlias =
+        _InflightRuntimeLoadKey.fromRequest(request);
     final PixaCacheKey cacheKey = scheduledRequest.cacheKey;
     final _InflightRuntimeLoadKey inflightKey =
         _InflightRuntimeLoadKey.fromRequest(scheduledRequest);
@@ -131,6 +140,7 @@ final class PixaPipeline {
       _totalCoalesced++;
       existing.listeners.add(listener);
       listener.inflight = existing;
+      _registerPromotionAlias(existing, promotionAlias);
       _promoteQueuedInflight(existing, request);
       _emit(
         PixaEvent(
@@ -173,6 +183,7 @@ final class PixaPipeline {
     _inflight[inflightKey] = inflight;
     _queue.add(inflight);
     _markQueued(inflight);
+    _registerPromotionAlias(inflight, promotionAlias);
     _totalQueued++;
     _emit(
       PixaEvent(
@@ -189,7 +200,7 @@ final class PixaPipeline {
         name: 'scheduler.queued',
         request: scheduledRequest,
         attributes: <String, Object?>{
-          'priority': scheduledRequest.priority.name,
+          'priority': inflight.effectivePriority.name,
           'queueDepth': _queuedRuntimeLoads,
           'maxQueuedRuntimeLoads': maxQueuedRuntimeLoads,
         },
@@ -199,6 +210,31 @@ final class PixaPipeline {
     return PixaPipelineHandle._(requestId, listener.future, () {
       _cancelListener(listener);
     });
+  }
+
+  /// Raises the priority of matching queued work without adding a consumer.
+  @internal
+  bool promotePriority(PixaRequest request) {
+    final _InflightRuntimeLoadKey promotionAlias =
+        _InflightRuntimeLoadKey.fromRequest(request);
+    final Set<_InflightRuntimeLoad>? inflights =
+        _inflightByPromotionAlias[promotionAlias];
+    if (inflights == null || inflights.isEmpty) {
+      _rememberPendingPriorityPromotion(promotionAlias, request.priority);
+      return false;
+    }
+    var promoted = false;
+    for (final _InflightRuntimeLoad inflight in List<_InflightRuntimeLoad>.of(
+      inflights,
+    )) {
+      if (inflight.isStarted) {
+        continue;
+      }
+      final PixaPriority previous = inflight.effectivePriority;
+      _promoteQueuedInflight(inflight, request);
+      promoted = promoted || inflight.effectivePriority != previous;
+    }
+    return promoted;
   }
 
   /// Prefetches encoded bytes without creating a Flutter decoded image.
@@ -1272,6 +1308,58 @@ final class PixaPipeline {
     if (identical(_inflight[inflight.inflightKey], inflight)) {
       _inflight.remove(inflight.inflightKey);
     }
+    for (final _InflightRuntimeLoadKey alias
+        in inflight.promotionAliases.toList()) {
+      final Set<_InflightRuntimeLoad>? inflights =
+          _inflightByPromotionAlias[alias];
+      inflights?.remove(inflight);
+      if (inflights?.isEmpty ?? false) {
+        _inflightByPromotionAlias.remove(alias);
+      }
+    }
+    inflight.promotionAliases.clear();
+  }
+
+  void _registerPromotionAlias(
+    _InflightRuntimeLoad inflight,
+    _InflightRuntimeLoadKey alias,
+  ) {
+    if (!inflight.promotionAliases.add(alias)) {
+      return;
+    }
+    _inflightByPromotionAlias
+        .putIfAbsent(alias, () => <_InflightRuntimeLoad>{})
+        .add(inflight);
+    final _PendingPriorityPromotion? pending = _pendingPriorityPromotions
+        .remove(alias);
+    if (pending == null) {
+      return;
+    }
+    _promoteQueuedInflight(
+      inflight,
+      inflight.request.copyWith(priority: pending.priority),
+    );
+  }
+
+  void _rememberPendingPriorityPromotion(
+    _InflightRuntimeLoadKey alias,
+    PixaPriority priority,
+  ) {
+    final _PendingPriorityPromotion? existing =
+        _pendingPriorityPromotions[alias];
+    if (existing != null &&
+        _priorityRank(existing.priority) >= _priorityRank(priority)) {
+      return;
+    }
+    final _PendingPriorityPromotion pending = _PendingPriorityPromotion(
+      priority,
+    );
+    _pendingPriorityPromotions[alias] = pending;
+    scheduleMicrotask(() {
+      if (identical(_pendingPriorityPromotions[alias], pending)) {
+        _pendingPriorityPromotions.remove(alias);
+      }
+    });
   }
 
   void _promoteQueuedInflight(
@@ -1445,7 +1533,11 @@ final class PixaPipeline {
     return stats;
   }
 
-  PixaRequest _resolveCacheFirstRequest(PixaRequest request, int requestId) {
+  PixaRequest _resolveCacheFirstRequest(
+    PixaRequest request,
+    int requestId, {
+    bool emitSelection = true,
+  }) {
     if (request.sources.isEmpty) {
       return request;
     }
@@ -1461,19 +1553,21 @@ final class PixaPipeline {
       if (!_canUseEncodedCache(candidate)) {
         continue;
       }
-      _emit(
-        PixaEvent(
-          requestId: requestId,
-          stage: PixaStage.cacheLookup,
-          name: 'request.sourceSelectedFromCache',
-          request: candidate,
-          attributes: <String, Object?>{
-            'candidateIndex': index,
-            'candidateCount': candidates.length,
-            'sourceLabel': candidate.source.safeLabel,
-          },
-        ),
-      );
+      if (emitSelection) {
+        _emit(
+          PixaEvent(
+            requestId: requestId,
+            stage: PixaStage.cacheLookup,
+            name: 'request.sourceSelectedFromCache',
+            request: candidate,
+            attributes: <String, Object?>{
+              'candidateIndex': index,
+              'candidateCount': candidates.length,
+              'sourceLabel': candidate.source.safeLabel,
+            },
+          ),
+        );
+      }
       return candidate;
     }
     return request;
@@ -2546,80 +2640,41 @@ final class _QueuedInflightEntry {
   final int version;
 }
 
+final class _PendingPriorityPromotion {
+  const _PendingPriorityPromotion(this.priority);
+
+  final PixaPriority priority;
+}
+
 final class _InflightRuntimeLoadKey {
   _InflightRuntimeLoadKey._({
     required this.cacheKey,
     required this.encodedCacheKey,
-    required this.cacheMode,
-    required this.maxAge,
-    required this.privateDiskCache,
-    required this.limits,
-    required this.redirectPolicy,
-    required this.retryMode,
-    required this.retryMaxAttempts,
-    required this.retryDelay,
-    required this.retryJitter,
+    required this.loadPolicy,
   });
 
   factory _InflightRuntimeLoadKey.fromRequest(PixaRequest request) {
     return _InflightRuntimeLoadKey._(
       cacheKey: request.cacheKey,
       encodedCacheKey: request.encodedCacheKey,
-      cacheMode: request.cachePolicy.mode,
-      maxAge: request.cachePolicy.maxAge,
-      privateDiskCache: request.cachePolicy.privateDiskCache,
-      limits: request.limits,
-      redirectPolicy: request.redirectPolicy,
-      retryMode: request.retryPolicy.mode,
-      retryMaxAttempts: request.retryPolicy.maxAttempts,
-      retryDelay: request.retryPolicy.delay,
-      retryJitter: request.retryPolicy.jitter,
+      loadPolicy: PixaRequestLoadPolicyKey.fromRequest(request),
     );
   }
 
   final PixaCacheKey cacheKey;
   final PixaCacheKey encodedCacheKey;
-  final PixaCacheMode cacheMode;
-  final Duration? maxAge;
-  final bool privateDiskCache;
-  final PixaRequestLimits limits;
-  final PixaRedirectPolicy redirectPolicy;
-  final PixaRetryMode retryMode;
-  final int retryMaxAttempts;
-  final Duration retryDelay;
-  final Duration retryJitter;
+  final PixaRequestLoadPolicyKey loadPolicy;
 
   @override
   bool operator ==(Object other) {
     return other is _InflightRuntimeLoadKey &&
         other.cacheKey == cacheKey &&
         other.encodedCacheKey == encodedCacheKey &&
-        other.cacheMode == cacheMode &&
-        other.maxAge == maxAge &&
-        other.privateDiskCache == privateDiskCache &&
-        other.limits == limits &&
-        other.redirectPolicy == redirectPolicy &&
-        other.retryMode == retryMode &&
-        other.retryMaxAttempts == retryMaxAttempts &&
-        other.retryDelay == retryDelay &&
-        other.retryJitter == retryJitter;
+        other.loadPolicy == loadPolicy;
   }
 
   @override
-  int get hashCode {
-    return Object.hash(
-      cacheKey,
-      encodedCacheKey,
-      cacheMode,
-      maxAge,
-      privateDiskCache,
-      limits,
-      redirectPolicy,
-      retryMode,
-      retryMaxAttempts,
-      Object.hash(retryDelay, retryJitter),
-    );
-  }
+  int get hashCode => Object.hash(cacheKey, encodedCacheKey, loadPolicy);
 }
 
 final class _RuntimeLoadIsolateJob {
@@ -2664,6 +2719,8 @@ final class _InflightRuntimeLoad {
   final int sequence;
   final int startedAtMicros;
   final List<_PipelineListener> listeners = <_PipelineListener>[];
+  final Set<_InflightRuntimeLoadKey> promotionAliases =
+      <_InflightRuntimeLoadKey>{};
   PixaPriority effectivePriority;
   PixaRuntimeCancelToken? runtimeCancelToken;
   PixaCacheKey? memoryPinKey;

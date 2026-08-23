@@ -1081,6 +1081,609 @@ void main() {
     },
   );
 
+  test(
+    'removed image stream consumer stops receiving shared progress',
+    () async {
+      final Directory cacheRoot = await Directory.systemTemp.createTemp(
+        'pixa-provider-progress-detach-',
+      );
+      addTearDown(() => cacheRoot.delete(recursive: true));
+      final ImageCache imageCache = PaintingBinding.instance.imageCache;
+      imageCache.clear();
+      imageCache.clearLiveImages();
+      addTearDown(() {
+        imageCache.clear();
+        imageCache.clearLiveImages();
+      });
+      await Pixa.configure(PixaConfig(cacheRootPath: cacheRoot.path));
+
+      final Completer<void> fetchStarted = Completer<void>();
+      final Completer<Uint8List> pendingBytes = Completer<Uint8List>();
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('detached-progress-image', () async {
+          fetchStarted.complete();
+          return pendingBytes.future;
+        }),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      final List<PixaProgress> removedProgress = <PixaProgress>[];
+      final List<PixaProgress> activeProgress = <PixaProgress>[];
+      final ImageStream removedStream = PixaProvider(
+        request: request,
+        onProgress: removedProgress.add,
+      ).resolve(ImageConfiguration.empty);
+      final ImageStream activeStream = PixaProvider(
+        request: request,
+        onProgress: activeProgress.add,
+      ).resolve(ImageConfiguration.empty);
+      final ImageStreamListener removedListener = ImageStreamListener(
+        (ImageInfo image, bool synchronousCall) => image.dispose(),
+      );
+      final Completer<ImageInfo> activeImage = Completer<ImageInfo>();
+      final ImageStreamListener activeListener = ImageStreamListener((
+        ImageInfo image,
+        bool synchronousCall,
+      ) {
+        if (!activeImage.isCompleted) {
+          activeImage.complete(image);
+        } else {
+          image.dispose();
+        }
+      });
+
+      removedStream.addListener(removedListener);
+      activeStream.addListener(activeListener);
+      await fetchStarted.future.timeout(const Duration(seconds: 5));
+      removedStream.removeListener(removedListener);
+      final int progressCountAtRemoval = removedProgress.length;
+
+      pendingBytes.complete(_minimalGif());
+      final ImageInfo image = await activeImage.future.timeout(
+        const Duration(seconds: 5),
+      );
+      activeStream.removeListener(activeListener);
+      image.dispose();
+
+      expect(removedProgress, hasLength(progressCountAtRemoval));
+      expect(
+        activeProgress.any(
+          (PixaProgress progress) => progress.stage == PixaStage.complete,
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'synchronous cache-hit self-removal does not retain progress subscription',
+    () async {
+      final Directory cacheRoot = await Directory.systemTemp.createTemp(
+        'pixa-provider-progress-sync-remove-',
+      );
+      addTearDown(() => cacheRoot.delete(recursive: true));
+      final ImageCache imageCache = PaintingBinding.instance.imageCache;
+      imageCache.clear();
+      imageCache.clearLiveImages();
+      addTearDown(() {
+        imageCache.clear();
+        imageCache.clearLiveImages();
+      });
+      await Pixa.configure(PixaConfig(cacheRootPath: cacheRoot.path));
+
+      final Completer<void> fetchStarted = Completer<void>();
+      final Completer<Uint8List> pendingBytes = Completer<Uint8List>();
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('sync-remove-progress', () async {
+          fetchStarted.complete();
+          return pendingBytes.future;
+        }),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      final ui.Image cachedImage = await createTestImage(width: 1, height: 1);
+      addTearDown(cachedImage.dispose);
+      final PixaProvider seedProvider = PixaProvider(request: request);
+      imageCache.putIfAbsent(
+        seedProvider,
+        () => OneFrameImageStreamCompleter(
+          SynchronousFuture<ImageInfo>(ImageInfo(image: cachedImage.clone())),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      final List<PixaProgress> removedProgress = <PixaProgress>[];
+      final ImageStream removedStream = PixaProvider(
+        request: request,
+        onProgress: removedProgress.add,
+      ).resolve(ImageConfiguration.empty);
+      late final ImageStreamListener removedListener;
+      var removedSynchronously = false;
+      removedListener = ImageStreamListener((
+        ImageInfo image,
+        bool synchronousCall,
+      ) {
+        removedSynchronously = synchronousCall;
+        image.dispose();
+        removedStream.removeListener(removedListener);
+      });
+      removedStream.addListener(removedListener);
+      expect(removedSynchronously, isTrue);
+
+      expect(imageCache.evict(seedProvider), isTrue);
+      final List<PixaProgress> activeProgress = <PixaProgress>[];
+      final ImageStream activeStream = PixaProvider(
+        request: request,
+        onProgress: activeProgress.add,
+      ).resolve(ImageConfiguration.empty);
+      final Completer<ImageInfo> activeImage = Completer<ImageInfo>();
+      final ImageStreamListener activeListener = ImageStreamListener((
+        ImageInfo image,
+        bool synchronousCall,
+      ) {
+        if (!activeImage.isCompleted) {
+          activeImage.complete(image);
+        } else {
+          image.dispose();
+        }
+      });
+      activeStream.addListener(activeListener);
+      await fetchStarted.future.timeout(const Duration(seconds: 5));
+      pendingBytes.complete(_minimalGif());
+      final ImageInfo image = await activeImage.future.timeout(
+        const Duration(seconds: 5),
+      );
+      activeStream.removeListener(activeListener);
+      image.dispose();
+
+      expect(removedProgress, isEmpty);
+      expect(activeProgress, isNotEmpty);
+    },
+  );
+
+  test(
+    'synchronous cached error self-removal does not retain progress subscription',
+    () async {
+      final Directory cacheRoot = await Directory.systemTemp.createTemp(
+        'pixa-provider-progress-sync-error-remove-',
+      );
+      addTearDown(() => cacheRoot.delete(recursive: true));
+      final ImageCache imageCache = PaintingBinding.instance.imageCache;
+      imageCache.clear();
+      imageCache.clearLiveImages();
+      addTearDown(() {
+        imageCache.clear();
+        imageCache.clearLiveImages();
+      });
+      await Pixa.configure(PixaConfig(cacheRootPath: cacheRoot.path));
+
+      final Completer<void> fetchStarted = Completer<void>();
+      final Completer<Uint8List> pendingBytes = Completer<Uint8List>();
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('sync-error-remove-progress', () async {
+          fetchStarted.complete();
+          return pendingBytes.future;
+        }),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      final _TestImageStreamCompleter cachedErrorCompleter =
+          _TestImageStreamCompleter();
+      final ImageStreamCompleterHandle keepAlive = cachedErrorCompleter
+          .keepAlive();
+      final ImageStreamListener seedErrorListener = ImageStreamListener((
+        ImageInfo image,
+        bool synchronousCall,
+      ) {
+        fail('cached error seed must not produce an image');
+      }, onError: (Object error, StackTrace? stackTrace) {});
+      cachedErrorCompleter.addListener(seedErrorListener);
+      cachedErrorCompleter.reportError(
+        exception: StateError('cached image failure'),
+        stack: StackTrace.empty,
+        silent: true,
+      );
+      cachedErrorCompleter.removeListener(seedErrorListener);
+      final PixaProvider seedProvider = PixaProvider(request: request);
+      imageCache.putIfAbsent(seedProvider, () => cachedErrorCompleter);
+      keepAlive.dispose();
+
+      final List<PixaProgress> removedProgress = <PixaProgress>[];
+      final ImageStream removedStream = PixaProvider(
+        request: request,
+        onProgress: removedProgress.add,
+      ).resolve(ImageConfiguration.empty);
+      late final ImageStreamListener removedListener;
+      var removedSynchronously = false;
+      removedListener = ImageStreamListener(
+        (ImageInfo image, bool synchronousCall) {
+          image.dispose();
+          fail('cached error stream must not produce an image');
+        },
+        onError: (Object error, StackTrace? stackTrace) {
+          removedSynchronously = true;
+          removedStream.removeListener(removedListener);
+        },
+      );
+      removedStream.addListener(removedListener);
+      expect(removedSynchronously, isTrue);
+
+      expect(imageCache.evict(seedProvider), isTrue);
+      final List<PixaProgress> activeProgress = <PixaProgress>[];
+      final ImageStream activeStream = PixaProvider(
+        request: request,
+        onProgress: activeProgress.add,
+      ).resolve(ImageConfiguration.empty);
+      final Completer<ImageInfo> activeImage = Completer<ImageInfo>();
+      final ImageStreamListener activeListener = ImageStreamListener((
+        ImageInfo image,
+        bool synchronousCall,
+      ) {
+        if (!activeImage.isCompleted) {
+          activeImage.complete(image);
+        } else {
+          image.dispose();
+        }
+      });
+      activeStream.addListener(activeListener);
+      await fetchStarted.future.timeout(const Duration(seconds: 5));
+      pendingBytes.complete(_minimalGif());
+      final ImageInfo image = await activeImage.future.timeout(
+        const Duration(seconds: 5),
+      );
+      activeStream.removeListener(activeListener);
+      image.dispose();
+
+      expect(removedProgress, isEmpty);
+      expect(activeProgress, isNotEmpty);
+    },
+  );
+
+  test(
+    'cached image bound after listener registration is not synchronous',
+    () async {
+      final Directory cacheRoot = await Directory.systemTemp.createTemp(
+        'pixa-provider-initial-listener-',
+      );
+      addTearDown(() => cacheRoot.delete(recursive: true));
+      final ImageCache imageCache = PaintingBinding.instance.imageCache;
+      imageCache.clear();
+      imageCache.clearLiveImages();
+      addTearDown(() {
+        imageCache.clear();
+        imageCache.clearLiveImages();
+      });
+      await Pixa.configure(PixaConfig(cacheRootPath: cacheRoot.path));
+
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom(
+          'initial-listener-cache-hit',
+          () async => _minimalGif(),
+        ),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      final ui.Image cachedImage = await createTestImage(width: 1, height: 1);
+      addTearDown(cachedImage.dispose);
+      final PixaProvider provider = PixaProvider(
+        request: request,
+        onProgress: (_) {},
+      );
+      imageCache.putIfAbsent(
+        provider,
+        () => OneFrameImageStreamCompleter(
+          SynchronousFuture<ImageInfo>(ImageInfo(image: cachedImage.clone())),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      final ImageStream stream = ImageStream();
+      bool? synchronousCall;
+      final ImageStreamListener listener = ImageStreamListener((
+        ImageInfo image,
+        bool synchronous,
+      ) {
+        synchronousCall = synchronous;
+        image.dispose();
+      });
+      stream.addListener(listener);
+      provider.resolveStreamForKey(ImageConfiguration.empty, stream, provider, (
+        Object error,
+        StackTrace? stackTrace,
+      ) {
+        fail('cached image resolution failed: $error');
+      });
+
+      expect(synchronousCall, isFalse);
+      stream.removeListener(listener);
+    },
+  );
+
+  test('equal provider resolution promotes queued request priority', () async {
+    final Directory cacheRoot = await Directory.systemTemp.createTemp(
+      'pixa-provider-priority-promotion-',
+    );
+    addTearDown(() => cacheRoot.delete(recursive: true));
+    final ImageCache imageCache = PaintingBinding.instance.imageCache;
+    imageCache.clear();
+    imageCache.clearLiveImages();
+    addTearDown(() {
+      imageCache.clear();
+      imageCache.clearLiveImages();
+    });
+    final Completer<String> secondStarted = Completer<String>();
+    var startEvents = 0;
+    await Pixa.configure(
+      PixaConfig(
+        cacheRootPath: cacheRoot.path,
+        networkConcurrency: 1,
+        observers: <PixaObserver>[
+          PixaCallbackObserver((PixaEvent event) {
+            if (event.name != 'scheduler.start') {
+              return;
+            }
+            startEvents += 1;
+            if (startEvents == 2 && !secondStarted.isCompleted) {
+              secondStarted.complete(event.request!.sourceLabel);
+            }
+          }),
+        ],
+      ),
+    );
+
+    final Completer<Uint8List> blockerBytes = Completer<Uint8List>();
+    final Completer<void> blockerStarted = Completer<void>();
+    final PixaPipelineHandle blockerHandle = Pixa.pipeline.startLoad(
+      PixaRequest(
+        source: PixaSource.custom('provider-priority-blocker', () {
+          blockerStarted.complete();
+          return blockerBytes.future;
+        }),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      ),
+    );
+    final Future<void> blockerDrain = _drainPipelineHandle(blockerHandle);
+    await blockerStarted.future.timeout(const Duration(seconds: 5));
+
+    final PixaRequest lowPriorityRequest = PixaRequest(
+      source: PixaSource.custom(
+        'provider-priority-target',
+        () async => _minimalGif(),
+      ),
+      cachePolicy: const PixaCachePolicy.noStore(),
+      priority: PixaPriority.low,
+    );
+    final ImageStream lowPriorityStream = PixaProvider(
+      request: lowPriorityRequest,
+    ).resolve(ImageConfiguration.empty);
+    final ImageStreamListener lowPriorityListener = ImageStreamListener(
+      (ImageInfo image, bool synchronousCall) => image.dispose(),
+    );
+    lowPriorityStream.addListener(lowPriorityListener);
+    await _waitForQueueDepth(1);
+
+    final PixaPipelineHandle normalHandle = Pixa.pipeline.startLoad(
+      PixaRequest(
+        source: PixaSource.custom(
+          'provider-priority-normal',
+          () async => _minimalGif(),
+        ),
+        cachePolicy: const PixaCachePolicy.noStore(),
+        priority: PixaPriority.normal,
+      ),
+    );
+    final Future<void> normalDrain = _drainPipelineHandle(normalHandle);
+    await _waitForQueueDepth(2);
+
+    PixaProvider(
+      request: lowPriorityRequest.copyWith(priority: PixaPriority.immediate),
+    ).resolve(ImageConfiguration.empty);
+    blockerBytes.complete(_minimalGif());
+    final String started = await secondStarted.future.timeout(
+      const Duration(seconds: 5),
+    );
+
+    expect(started, 'custom:provider-priority-target');
+
+    lowPriorityStream.removeListener(lowPriorityListener);
+    normalHandle.cancel();
+    await blockerDrain;
+    await normalDrain;
+  });
+
+  test(
+    'back-to-back equal provider resolution preserves priority promotion',
+    () async {
+      final Directory cacheRoot = await Directory.systemTemp.createTemp(
+        'pixa-provider-priority-race-',
+      );
+      addTearDown(() => cacheRoot.delete(recursive: true));
+      final ImageCache imageCache = PaintingBinding.instance.imageCache;
+      imageCache.clear();
+      imageCache.clearLiveImages();
+      addTearDown(() {
+        imageCache.clear();
+        imageCache.clearLiveImages();
+      });
+      final Completer<String> secondStarted = Completer<String>();
+      var startEvents = 0;
+      await Pixa.configure(
+        PixaConfig(
+          cacheRootPath: cacheRoot.path,
+          networkConcurrency: 1,
+          observers: <PixaObserver>[
+            PixaCallbackObserver((PixaEvent event) {
+              if (event.name != 'scheduler.start') {
+                return;
+              }
+              startEvents += 1;
+              if (startEvents == 2 && !secondStarted.isCompleted) {
+                secondStarted.complete(event.request!.sourceLabel);
+              }
+            }),
+          ],
+        ),
+      );
+
+      final Completer<Uint8List> blockerBytes = Completer<Uint8List>();
+      final Completer<void> blockerStarted = Completer<void>();
+      final PixaPipelineHandle blockerHandle = Pixa.pipeline.startLoad(
+        PixaRequest(
+          source: PixaSource.custom('provider-priority-race-blocker', () {
+            blockerStarted.complete();
+            return blockerBytes.future;
+          }),
+          cachePolicy: const PixaCachePolicy.noStore(),
+        ),
+      );
+      final Future<void> blockerDrain = _drainPipelineHandle(blockerHandle);
+      await blockerStarted.future.timeout(const Duration(seconds: 5));
+
+      final PixaRequest lowPriorityRequest = PixaRequest(
+        source: PixaSource.custom(
+          'provider-priority-race-target',
+          () async => _minimalGif(),
+        ),
+        cachePolicy: const PixaCachePolicy.noStore(),
+        priority: PixaPriority.low,
+      );
+      final ImageStream lowPriorityStream = PixaProvider(
+        request: lowPriorityRequest,
+      ).resolve(ImageConfiguration.empty);
+      final ImageStreamListener lowPriorityListener = ImageStreamListener(
+        (ImageInfo image, bool synchronousCall) => image.dispose(),
+      );
+      lowPriorityStream.addListener(lowPriorityListener);
+      PixaProvider(
+        request: lowPriorityRequest.copyWith(priority: PixaPriority.immediate),
+      ).resolve(ImageConfiguration.empty);
+
+      final PixaPipelineHandle normalHandle = Pixa.pipeline.startLoad(
+        PixaRequest(
+          source: PixaSource.custom(
+            'provider-priority-race-normal',
+            () async => _minimalGif(),
+          ),
+          cachePolicy: const PixaCachePolicy.noStore(),
+          priority: PixaPriority.normal,
+        ),
+      );
+      final Future<void> normalDrain = _drainPipelineHandle(normalHandle);
+      await _waitForQueueDepth(2);
+
+      blockerBytes.complete(_minimalGif());
+      final String started = await secondStarted.future.timeout(
+        const Duration(seconds: 5),
+      );
+
+      expect(started, 'custom:provider-priority-race-target');
+
+      lowPriorityStream.removeListener(lowPriorityListener);
+      normalHandle.cancel();
+      await blockerDrain;
+      await normalDrain;
+    },
+  );
+
+  test(
+    'completed decoded cache hit does not promote independent pipeline work',
+    () async {
+      final Directory cacheRoot = await Directory.systemTemp.createTemp(
+        'pixa-provider-completed-cache-priority-',
+      );
+      addTearDown(() => cacheRoot.delete(recursive: true));
+      final ImageCache imageCache = PaintingBinding.instance.imageCache;
+      imageCache.clear();
+      imageCache.clearLiveImages();
+      addTearDown(() {
+        imageCache.clear();
+        imageCache.clearLiveImages();
+      });
+      final Completer<String> secondStarted = Completer<String>();
+      var startEvents = 0;
+      await Pixa.configure(
+        PixaConfig(
+          cacheRootPath: cacheRoot.path,
+          networkConcurrency: 1,
+          observers: <PixaObserver>[
+            PixaCallbackObserver((PixaEvent event) {
+              if (event.name != 'scheduler.start') {
+                return;
+              }
+              startEvents += 1;
+              if (startEvents == 2 && !secondStarted.isCompleted) {
+                secondStarted.complete(event.request!.sourceLabel);
+              }
+            }),
+          ],
+        ),
+      );
+
+      final Completer<Uint8List> blockerBytes = Completer<Uint8List>();
+      final Completer<void> blockerStarted = Completer<void>();
+      final PixaPipelineHandle blockerHandle = Pixa.pipeline.startLoad(
+        PixaRequest(
+          source: PixaSource.custom('completed-cache-priority-blocker', () {
+            blockerStarted.complete();
+            return blockerBytes.future;
+          }),
+          cachePolicy: const PixaCachePolicy.noStore(),
+        ),
+      );
+      final Future<void> blockerDrain = _drainPipelineHandle(blockerHandle);
+      await blockerStarted.future.timeout(const Duration(seconds: 5));
+
+      final PixaRequest targetRequest = PixaRequest(
+        source: PixaSource.custom(
+          'completed-cache-priority-target',
+          () async => _minimalGif(),
+        ),
+        cachePolicy: const PixaCachePolicy.noStore(),
+        priority: PixaPriority.low,
+      );
+      final ui.Image cachedImage = await createTestImage(width: 1, height: 1);
+      addTearDown(cachedImage.dispose);
+      final PixaProvider cachedProvider = PixaProvider(request: targetRequest);
+      imageCache.putIfAbsent(
+        cachedProvider,
+        () => OneFrameImageStreamCompleter(
+          SynchronousFuture<ImageInfo>(ImageInfo(image: cachedImage.clone())),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(imageCache.statusForKey(cachedProvider).pending, isFalse);
+
+      final PixaPipelineHandle targetHandle = Pixa.pipeline.startLoad(
+        targetRequest,
+      );
+      final Future<void> targetDrain = _drainPipelineHandle(targetHandle);
+      final PixaPipelineHandle normalHandle = Pixa.pipeline.startLoad(
+        PixaRequest(
+          source: PixaSource.custom(
+            'completed-cache-priority-normal',
+            () async => _minimalGif(),
+          ),
+          cachePolicy: const PixaCachePolicy.noStore(),
+          priority: PixaPriority.normal,
+        ),
+      );
+      final Future<void> normalDrain = _drainPipelineHandle(normalHandle);
+      await _waitForQueueDepth(2);
+
+      PixaProvider(
+        request: targetRequest.copyWith(priority: PixaPriority.immediate),
+      ).resolve(ImageConfiguration.empty);
+      blockerBytes.complete(_minimalGif());
+      final String started = await secondStarted.future.timeout(
+        const Duration(seconds: 5),
+      );
+
+      expect(started, 'custom:completed-cache-priority-normal');
+
+      targetHandle.cancel();
+      normalHandle.cancel();
+      await blockerDrain;
+      await targetDrain;
+      await normalDrain;
+    },
+  );
+
   test('PixaProvider limits concurrent Flutter decode callbacks', () async {
     final Directory cacheRoot = await Directory.systemTemp.createTemp(
       'pixa-provider-decode-limit-',
@@ -2437,6 +3040,115 @@ void main() {
     expect(imageCache.containsKey(first), isTrue);
   });
 
+  test('PixaProvider key isolates request execution policies', () {
+    final PixaRequest base = PixaRequest(
+      source: PixaSource.custom(
+        'decoded-policy-isolation',
+        () async => _minimalGif(),
+      ),
+    );
+    final PixaProvider baseProvider = PixaProvider(request: base);
+    final Map<String, PixaRequest> variants = <String, PixaRequest>{
+      'cache mode': base.copyWith(
+        cachePolicy: const PixaCachePolicy(mode: PixaCacheMode.cacheOnly),
+      ),
+      'max age': base.copyWith(
+        cachePolicy: const PixaCachePolicy(maxAge: Duration(milliseconds: 1)),
+      ),
+      'request limit': base.copyWith(
+        limits: const PixaRequestLimits(maxDecodedPixels: 1),
+      ),
+      'encoded byte limit': base.copyWith(
+        limits: const PixaRequestLimits(maxEncodedBytes: 1),
+      ),
+      'animation frame limit': base.copyWith(
+        limits: const PixaRequestLimits(maxAnimationFrames: 1),
+      ),
+      'animation duration limit': base.copyWith(
+        limits: const PixaRequestLimits(
+          maxAnimationDuration: Duration(milliseconds: 1),
+        ),
+      ),
+      'processor output limit': base.copyWith(
+        limits: const PixaRequestLimits(maxProcessorOutputBytes: 1),
+      ),
+      'redirect count limit': base.copyWith(
+        limits: const PixaRequestLimits(maxRedirects: 1),
+      ),
+      'timeout': base.copyWith(
+        limits: const PixaRequestLimits(timeout: Duration(milliseconds: 1)),
+      ),
+      'connect timeout': base.copyWith(
+        limits: const PixaRequestLimits(
+          connectTimeout: Duration(milliseconds: 1),
+        ),
+      ),
+      'idle timeout': base.copyWith(
+        limits: const PixaRequestLimits(idleTimeout: Duration(milliseconds: 1)),
+      ),
+      'retry': base.copyWith(
+        retryPolicy: const PixaRetryPolicy(
+          mode: PixaRetryMode.fixed,
+          maxAttempts: 2,
+        ),
+      ),
+      'retry delay': base.copyWith(
+        retryPolicy: const PixaRetryPolicy(delay: Duration(milliseconds: 1)),
+      ),
+      'retry jitter': base.copyWith(
+        retryPolicy: const PixaRetryPolicy(jitter: Duration(milliseconds: 1)),
+      ),
+    };
+
+    for (final MapEntry<String, PixaRequest> entry in variants.entries) {
+      expect(entry.value.cacheKey, base.cacheKey, reason: entry.key);
+      expect(
+        PixaProvider(request: entry.value),
+        isNot(equals(baseProvider)),
+        reason: entry.key,
+      );
+    }
+
+    final Map<String, PixaRequest> cacheKeyVariants = <String, PixaRequest>{
+      'private disk cache': base.copyWith(
+        cachePolicy: const PixaCachePolicy(privateDiskCache: true),
+      ),
+      'cross-host redirect': base.copyWith(
+        redirectPolicy: const PixaRedirectPolicy(
+          allowCrossHostRedirects: false,
+        ),
+      ),
+      'HTTPS downgrade': base.copyWith(
+        redirectPolicy: const PixaRedirectPolicy(allowHttpsToHttp: true),
+      ),
+    };
+    for (final MapEntry<String, PixaRequest> entry
+        in cacheKeyVariants.entries) {
+      expect(entry.value.cacheKey, isNot(base.cacheKey), reason: entry.key);
+      expect(
+        PixaProvider(request: entry.value),
+        isNot(equals(baseProvider)),
+        reason: entry.key,
+      );
+    }
+
+    final PixaProvider equalProvider = PixaProvider(
+      request: base.copyWith(
+        cachePolicy: const PixaCachePolicy(),
+        limits: const PixaRequestLimits(),
+        redirectPolicy: const PixaRedirectPolicy(),
+        retryPolicy: const PixaRetryPolicy.none(),
+      ),
+    );
+    expect(equalProvider, baseProvider);
+    expect(equalProvider.hashCode, baseProvider.hashCode);
+    expect(
+      PixaProvider(request: base.copyWith(priority: PixaPriority.immediate)),
+      baseProvider,
+      reason: 'priority promotion must preserve the decoded cache identity',
+    );
+  });
+
   testWidgets(
     'refresh and network-only providers bypass old Flutter decoded cache entries',
     (WidgetTester tester) async {
@@ -2714,6 +3426,28 @@ Future<void> _waitForCompletionGateIdle() async {
   }
   final Map<String, Object?> snapshot = PixaDebugInspector.snapshot().toJson();
   throw StateError('Pixa completion gate did not become idle: $snapshot');
+}
+
+Future<void> _waitForQueueDepth(int expectedDepth) async {
+  for (var attempt = 0; attempt < 100; attempt += 1) {
+    if (Pixa.pipeline.schedulerStats().queueDepth >= expectedDepth) {
+      return;
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+  throw StateError(
+    'Pixa scheduler did not reach queue depth $expectedDepth: '
+    '${Pixa.pipeline.schedulerStats().queueDepth}',
+  );
+}
+
+Future<void> _drainPipelineHandle(PixaPipelineHandle handle) async {
+  try {
+    final PixaPipelineLoad load = await handle.future;
+    load.dispose();
+  } on PixaFailure {
+    // Cancellation is expected during cleanup.
+  }
 }
 
 Future<ui.TargetImageSize> _captureEngineTarget({
@@ -3174,3 +3908,5 @@ final class _TrackingCodec implements ui.Codec {
     isDisposed = true;
   }
 }
+
+final class _TestImageStreamCompleter extends ImageStreamCompleter {}

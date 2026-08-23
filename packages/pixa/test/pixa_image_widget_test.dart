@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pixa/pixa.dart';
+import 'package:pixa/pixa_plugins.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -158,6 +159,96 @@ void main() {
     expect(find.text('0.25'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
+  });
+
+  testWidgets('PixaImage renders real pipeline progress before completion', (
+    WidgetTester tester,
+  ) async {
+    final Completer<void> fetchEntered = Completer<void>();
+    final Completer<PixaBytePayload> payload = Completer<PixaBytePayload>();
+    await _configure(
+      'pixa-widget-real-progress-',
+      plugins: <PixaPlugin>[
+        _ProgressFetcherPlugin(
+          fetchEntered: fetchEntered,
+          payload: payload.future,
+        ),
+      ],
+    );
+    final PixaController controller = PixaController();
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PixaImage(
+          controller: controller,
+          request: PixaRequest(
+            source: PixaSource.custom(
+              'test-progress',
+              () async => throw StateError('plugin fetcher must run'),
+            ),
+            targetSize: const PixaTargetSize(width: 1, height: 1),
+            cachePolicy: const PixaCachePolicy.noStore(),
+            pluginExecutionPolicy:
+                const PixaPluginExecutionPolicy.runtimeFirstWithDart(),
+          ),
+          progressBuilder: (BuildContext context, PixaProgress? progress) {
+            return Text(
+              progress?.message ?? 'waiting',
+              key: const Key('real-progress'),
+            );
+          },
+        ),
+      ),
+    );
+    await tester.runAsync(
+      () => fetchEntered.future.timeout(const Duration(seconds: 5)),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('plugin-progress'), findsOneWidget);
+    expect(controller.state, isA<PixaLoading>());
+
+    payload.complete(
+      PixaBytePayload(bytes: _minimalGif(), mimeType: 'image/gif'),
+    );
+    await tester.runAsync(_allowAsyncWork);
+    await _pumpUntil(tester, find.byType(RawImage));
+  });
+
+  testWidgets('Flutter Image receives Pixa pipeline progress while loading', (
+    WidgetTester tester,
+  ) async {
+    await _configure('pixa-widget-image-progress-');
+    final Completer<void> fetchStarted = Completer<void>();
+    final Completer<Uint8List> bytes = Completer<Uint8List>();
+    final List<PixaProgress> progressEvents = <PixaProgress>[];
+    final PixaProvider provider = PixaProvider(
+      request: PixaRequest(
+        source: PixaSource.custom('image-progress', () {
+          fetchStarted.complete();
+          return bytes.future;
+        }),
+        targetSize: const PixaTargetSize(width: 1, height: 1),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      ),
+      onProgress: progressEvents.add,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SizedBox(width: 1, height: 1, child: Image(image: provider)),
+      ),
+    );
+    await tester.runAsync(
+      () => fetchStarted.future.timeout(const Duration(seconds: 5)),
+    );
+    bytes.complete(_minimalGif());
+    await tester.runAsync(_allowAsyncWork);
+    await _pumpUntil(tester, find.byType(RawImage));
+
+    expect(progressEvents, isNotEmpty);
   });
 
   testWidgets('PixaImage renders progressive preview from load progress', (
@@ -1686,6 +1777,288 @@ void main() {
     await tester.pump();
   });
 
+  testWidgets(
+    'PixaImage reuses provider across semantically equal request rebuilds',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-provider-rebuild-');
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom(
+          'provider-rebuild',
+          () async => _minimalGif(),
+        ),
+        targetSize: const PixaTargetSize(width: 1, height: 1),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      final ui.Image cachedImage =
+          await tester.runAsync(() => createTestImage(width: 1, height: 1)) ??
+          (throw StateError('Failed to create provider rebuild image.'));
+      addTearDown(cachedImage.dispose);
+      _seedDecodedCacheSync(request, image: cachedImage);
+      late StateSetter rebuild;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (BuildContext context, StateSetter setState) {
+              rebuild = setState;
+              return SizedBox(
+                width: 40,
+                height: 40,
+                child: PixaImage(request: request.copyWith()),
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      final PixaProvider first =
+          tester.widget<Image>(find.byType(Image)).image as PixaProvider;
+      final Element firstImageElement = tester.element(find.byType(Image));
+
+      for (var rebuildIndex = 0; rebuildIndex < 256; rebuildIndex += 1) {
+        rebuild(() {});
+        await tester.pump();
+        final PixaProvider current =
+            tester.widget<Image>(find.byType(Image)).image as PixaProvider;
+        expect(current, same(first), reason: 'rebuild $rebuildIndex');
+        expect(
+          tester.element(find.byType(Image)),
+          same(firstImageElement),
+          reason: 'stream rebuild $rebuildIndex',
+        );
+      }
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'PixaImage ignores animation options without an animation controller',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-animation-options-');
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom(
+          'animation-options',
+          () async => _minimalGif(),
+        ),
+        targetSize: const PixaTargetSize(width: 1, height: 1),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      final ui.Image cachedImage =
+          await tester.runAsync(() => createTestImage(width: 1, height: 1)) ??
+          (throw StateError('Failed to create animation options image.'));
+      addTearDown(cachedImage.dispose);
+      _seedDecodedCacheSync(request, image: cachedImage);
+      var animationOptions = const PixaAnimationOptions();
+      late StateSetter rebuild;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (BuildContext context, StateSetter setState) {
+              rebuild = setState;
+              return PixaImage(
+                request: request,
+                animationOptions: animationOptions,
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      final PixaProvider firstProvider =
+          tester.widget<Image>(find.byType(Image)).image as PixaProvider;
+      final Element firstImageElement = tester.element(find.byType(Image));
+
+      rebuild(() {
+        animationOptions = const PixaAnimationOptions(
+          disposalPolicy: PixaAnimationDisposalPolicy.disposeDecodedFrames,
+        );
+      });
+      await tester.pump();
+
+      expect(
+        tester.widget<Image>(find.byType(Image)).image,
+        same(firstProvider),
+      );
+      expect(tester.element(find.byType(Image)), same(firstImageElement));
+    },
+  );
+
+  testWidgets(
+    'PixaImage replaces the stream lifecycle when request priority changes',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-provider-priority-');
+      final PixaRequest lowPriorityRequest = PixaRequest(
+        source: PixaSource.custom(
+          'provider-priority',
+          () async => _minimalGif(),
+        ),
+        targetSize: const PixaTargetSize(width: 1, height: 1),
+        cachePolicy: const PixaCachePolicy.noStore(),
+        priority: PixaPriority.low,
+      );
+      final ui.Image cachedImage =
+          await tester.runAsync(() => createTestImage(width: 1, height: 1)) ??
+          (throw StateError('Failed to create provider priority image.'));
+      addTearDown(cachedImage.dispose);
+      _seedDecodedCacheSync(lowPriorityRequest, image: cachedImage);
+      PixaRequest currentRequest = lowPriorityRequest;
+      late StateSetter rebuild;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (BuildContext context, StateSetter setState) {
+              rebuild = setState;
+              return PixaImage(request: currentRequest);
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      final PixaProvider firstProvider =
+          tester.widget<Image>(find.byType(Image)).image as PixaProvider;
+      final Element firstImageElement = tester.element(find.byType(Image));
+
+      rebuild(() {
+        currentRequest = lowPriorityRequest.copyWith(
+          priority: PixaPriority.immediate,
+        );
+      });
+      await tester.pump();
+      final PixaProvider promotedProvider =
+          tester.widget<Image>(find.byType(Image)).image as PixaProvider;
+
+      expect(promotedProvider, isNot(same(firstProvider)));
+      expect(promotedProvider.request.priority, PixaPriority.immediate);
+      expect(
+        tester.element(find.byType(Image)),
+        isNot(same(firstImageElement)),
+      );
+    },
+  );
+
+  testWidgets(
+    'PixaImage recreates its Image stream when progress mode changes',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-progress-mode-');
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('progress-mode', () async => _minimalGif()),
+        targetSize: const PixaTargetSize(width: 1, height: 1),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      final ui.Image cachedImage =
+          await tester.runAsync(() => createTestImage(width: 1, height: 1)) ??
+          (throw StateError('Failed to create progress mode image.'));
+      addTearDown(cachedImage.dispose);
+      _seedDecodedCacheSync(request, image: cachedImage);
+      var showProgress = false;
+      late StateSetter rebuild;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (BuildContext context, StateSetter setState) {
+              rebuild = setState;
+              return PixaImage(
+                request: request,
+                progressBuilder: showProgress
+                    ? (BuildContext context, PixaProgress? progress) =>
+                          const SizedBox(key: Key('dynamic-progress'))
+                    : null,
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      final Element withoutProgress = tester.element(find.byType(Image));
+
+      rebuild(() => showProgress = true);
+      await tester.pump();
+      final Element withProgress = tester.element(find.byType(Image));
+      expect(withProgress, isNot(same(withoutProgress)));
+
+      rebuild(() => showProgress = false);
+      await tester.pump();
+      expect(tester.element(find.byType(Image)), isNot(same(withProgress)));
+    },
+  );
+
+  testWidgets('PixaImage ignores queued progress from a replaced request', (
+    WidgetTester tester,
+  ) async {
+    await _configure('pixa-widget-stale-progress-');
+    final Completer<Uint8List> firstBytes = Completer<Uint8List>();
+    final Completer<Uint8List> secondBytes = Completer<Uint8List>();
+    addTearDown(() {
+      if (!firstBytes.isCompleted) {
+        firstBytes.complete(_minimalGif());
+      }
+      if (!secondBytes.isCompleted) {
+        secondBytes.complete(_minimalGif());
+      }
+    });
+    final PixaController controller = PixaController();
+    addTearDown(controller.dispose);
+    final List<int?> publishedProgressRequestIds = <int?>[];
+    controller.addListener(() {
+      final PixaLoadState state = controller.state;
+      if (state is PixaLoading) {
+        publishedProgressRequestIds.add(state.progress?.requestId);
+      }
+    });
+    final PixaRequest firstRequest = PixaRequest(
+      source: PixaSource.custom(
+        'stale-progress-first',
+        () => firstBytes.future,
+      ),
+      targetSize: const PixaTargetSize(width: 1, height: 1),
+      cachePolicy: const PixaCachePolicy.noStore(),
+    );
+    final PixaRequest secondRequest = PixaRequest(
+      source: PixaSource.custom(
+        'stale-progress-second',
+        () => secondBytes.future,
+      ),
+      targetSize: const PixaTargetSize(width: 1, height: 1),
+      cachePolicy: const PixaCachePolicy.noStore(),
+    );
+    PixaRequest currentRequest = firstRequest;
+    late StateSetter rebuild;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StatefulBuilder(
+          builder: (BuildContext context, StateSetter setState) {
+            rebuild = setState;
+            return PixaImage(controller: controller, request: currentRequest);
+          },
+        ),
+      ),
+    );
+    await tester.pump();
+    final PixaProvider firstProvider =
+        tester.widget<Image>(find.byType(Image)).image as PixaProvider;
+    expect(firstProvider.onProgress, isNotNull);
+
+    rebuild(() => currentRequest = secondRequest);
+    await tester.pump();
+    firstProvider.onProgress!(
+      const PixaProgress(
+        requestId: 4242,
+        stage: PixaStage.fetch,
+        receivedBytes: 1,
+        expectedBytes: 2,
+      ),
+    );
+    await tester.pump();
+
+    expect(publishedProgressRequestIds, isNot(contains(4242)));
+  });
+
   testWidgets('PixaImage applies widget fit to its automatic request', (
     WidgetTester tester,
   ) async {
@@ -1797,6 +2170,7 @@ void main() {
 Future<void> _configure(
   String prefix, {
   List<PixaObserver> observers = const <PixaObserver>[],
+  List<PixaPlugin> plugins = const <PixaPlugin>[],
 }) async {
   final ImageCache imageCache = PaintingBinding.instance.imageCache;
   imageCache.clear();
@@ -1808,7 +2182,11 @@ Future<void> _configure(
   final Directory cacheRoot = Directory.systemTemp.createTempSync(prefix);
   addTearDown(() => cacheRoot.delete(recursive: true));
   await Pixa.configure(
-    PixaConfig(cacheRootPath: cacheRoot.path, observers: observers),
+    PixaConfig(
+      cacheRootPath: cacheRoot.path,
+      observers: observers,
+      plugins: plugins,
+    ),
   );
 }
 
@@ -1898,6 +2276,79 @@ final class _ControlledDeferredLoadingPhysics extends ScrollPhysics {
     onRecommendation();
     onContext?.call(context);
     return shouldDefer();
+  }
+}
+
+final class _ProgressFetcherPlugin implements PixaPlugin {
+  const _ProgressFetcherPlugin({
+    required this.fetchEntered,
+    required this.payload,
+  });
+
+  final Completer<void> fetchEntered;
+  final Future<PixaBytePayload> payload;
+
+  @override
+  String get id => 'test-progress-fetcher';
+
+  @override
+  PixaVersionConstraint get compatiblePixaVersions =>
+      const PixaVersionConstraint(
+        minimumInclusive: '1.0.0',
+        maximumExclusive: '2.0.0',
+      );
+
+  @override
+  void register(PixaRegistry registry) {
+    registry.registerFetcher(
+      _ProgressFetcherDescriptor(fetchEntered: fetchEntered, payload: payload),
+    );
+  }
+}
+
+final class _ProgressFetcherDescriptor implements PixaDartFetcherDescriptor {
+  _ProgressFetcherDescriptor({
+    required Completer<void> fetchEntered,
+    required Future<PixaBytePayload> payload,
+  }) : fetcher = _ProgressFetcher(fetchEntered, payload);
+
+  @override
+  String get id => 'test-progress-fetcher';
+
+  @override
+  PixaPluginExecutionKind get executionKind => PixaPluginExecutionKind.dart;
+
+  @override
+  Set<String> get sourceKinds => const <String>{'test-progress'};
+
+  @override
+  final PixaFetcher fetcher;
+}
+
+final class _ProgressFetcher implements PixaFetcher {
+  const _ProgressFetcher(this.fetchEntered, this.payload);
+
+  final Completer<void> fetchEntered;
+  final Future<PixaBytePayload> payload;
+
+  @override
+  Future<PixaBytePayload> fetch(
+    PixaSource source,
+    PixaExecutionContext context,
+  ) async {
+    if (!fetchEntered.isCompleted) {
+      fetchEntered.complete();
+    }
+    context.emit(
+      PixaProgress(
+        requestId: context.requestId,
+        stage: PixaStage.fetch,
+        receivedBytes: 1,
+        expectedBytes: 2,
+        message: 'plugin-progress',
+      ),
+    );
+    return payload;
   }
 }
 
