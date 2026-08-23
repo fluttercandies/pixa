@@ -1,5 +1,5 @@
 use crate::{RuntimeError, RuntimeResult};
-use image::{DynamicImage, ImageDecoder, ImageDecoderRect, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::io::{BufReader, Cursor};
 
 /// Internal catalog of encoded raster formats Pixa can identify and route.
@@ -833,8 +833,23 @@ fn decode_png_region_rows(
     }
     let (png_color_type, bit_depth) = reader.output_color_type();
     let color_type = png_output_color_type(png_color_type, bit_depth, stage)?;
+    let row_and_region_peak = full_row_pitch
+        .checked_add(region_len)
+        .ok_or_else(|| RuntimeError::new(stage, false, "PNG region peak bytes overflow"))?;
+    if row_and_region_peak > max_region_bytes {
+        return Err(RuntimeError::new(
+            stage,
+            false,
+            format!(
+                "PNG row and region peak bytes exceed limit ({row_and_region_peak}>{max_region_bytes})"
+            ),
+        ));
+    }
     let mut row = vec![0_u8; full_row_pitch];
-    let mut region_bytes = Vec::with_capacity(region_len);
+    let mut region_bytes =
+        (bit_depth == png::BitDepth::Eight).then(|| Vec::with_capacity(region_len));
+    let mut region_u16 =
+        (bit_depth == png::BitDepth::Sixteen).then(|| Vec::with_capacity(region_len / 2));
     let y_end = region
         .y
         .checked_add(region.height)
@@ -848,7 +863,13 @@ fn decode_png_region_rows(
         .is_some()
     {
         if row_index >= region.y && row_index < y_end {
-            region_bytes.extend_from_slice(&row[x_offset..region_row_end]);
+            let region_row = &row[x_offset..region_row_end];
+            if let Some(region_bytes) = region_bytes.as_mut() {
+                region_bytes.extend_from_slice(region_row);
+            }
+            if let Some(region_u16) = region_u16.as_mut() {
+                extend_big_endian_u16(region_u16, region_row, stage)?;
+            }
         }
         row_index = row_index
             .checked_add(1)
@@ -857,17 +878,39 @@ fn decode_png_region_rows(
             break;
         }
     }
-    if region_bytes.len() != region_len {
+    let collected_bytes = if let Some(region_bytes) = region_bytes.as_ref() {
+        region_bytes.len()
+    } else if let Some(region_u16) = region_u16.as_ref() {
+        region_u16
+            .len()
+            .checked_mul(2)
+            .ok_or_else(|| RuntimeError::new(stage, false, "PNG region byte length overflows"))?
+    } else {
+        0
+    };
+    if collected_bytes != region_len {
         return Err(RuntimeError::new(
             stage,
             false,
             "PNG decoder ended before requested region was complete",
         ));
     }
-    if bit_depth == png::BitDepth::Sixteen {
-        convert_png_region_to_native_endian(&mut region_bytes, stage)?;
+    if let Some(region_u16) = region_u16 {
+        return dynamic_u16_image_from_region(
+            region_u16,
+            region.width,
+            region.height,
+            color_type,
+            stage,
+        );
     }
-    dynamic_image_from_region(region_bytes, region.width, region.height, color_type, stage)
+    dynamic_image_from_region(
+        region_bytes.unwrap_or_default(),
+        region.width,
+        region.height,
+        color_type,
+        stage,
+    )
 }
 
 fn decode_image_crate_farbfeld_region(
@@ -877,7 +920,7 @@ fn decode_image_crate_farbfeld_region(
     stage: &'static str,
     label: &'static str,
 ) -> RuntimeResult<DynamicImage> {
-    let mut decoder =
+    let decoder =
         image::codecs::farbfeld::FarbfeldDecoder::new(Cursor::new(bytes)).map_err(|error| {
             RuntimeError::new(
                 stage,
@@ -886,6 +929,8 @@ fn decode_image_crate_farbfeld_region(
             )
         })?;
     let color_type = decoder.color_type();
+    let (image_width, image_height) = decoder.dimensions();
+    validate_region_bounds(region, image_width, image_height, stage)?;
     let row_pitch = checked_region_row_pitch(region.width, color_type.bytes_per_pixel(), stage)?;
     let region_len = row_pitch
         .checked_mul(region.height as usize)
@@ -897,20 +942,49 @@ fn decode_image_crate_farbfeld_region(
             format!("tile region decoded bytes exceed limit ({region_len}>{max_region_bytes})"),
         ));
     }
-    let mut region_bytes = vec![0_u8; region_len];
-    decoder
-        .read_rect(
-            region.x,
-            region.y,
-            region.width,
-            region.height,
-            &mut region_bytes,
-            row_pitch,
-        )
-        .map_err(|error| {
-            RuntimeError::new(stage, false, format!("failed to decode {label}: {error}"))
+    let mut pixels = Vec::with_capacity(region_len / 2);
+    for row in 0..region.height {
+        let source_y = region
+            .y
+            .checked_add(row)
+            .ok_or_else(|| RuntimeError::new(stage, false, "Farbfeld row index overflows"))?;
+        let pixel_offset = u64::from(source_y)
+            .checked_mul(u64::from(image_width))
+            .and_then(|offset| offset.checked_add(u64::from(region.x)))
+            .ok_or_else(|| RuntimeError::new(stage, false, "Farbfeld pixel offset overflows"))?;
+        let byte_offset = pixel_offset
+            .checked_mul(8)
+            .and_then(|offset| offset.checked_add(16))
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or_else(|| RuntimeError::new(stage, false, "Farbfeld byte offset overflows"))?;
+        let row_end = byte_offset
+            .checked_add(row_pitch)
+            .ok_or_else(|| RuntimeError::new(stage, false, "Farbfeld row range overflows"))?;
+        let encoded_row = bytes.get(byte_offset..row_end).ok_or_else(|| {
+            RuntimeError::new(stage, false, format!("truncated {label} pixel data"))
         })?;
-    dynamic_image_from_region(region_bytes, region.width, region.height, color_type, stage)
+        extend_big_endian_u16(&mut pixels, encoded_row, stage)?;
+    }
+    dynamic_u16_image_from_region(pixels, region.width, region.height, color_type, stage)
+}
+
+fn extend_big_endian_u16(
+    output: &mut Vec<u16>,
+    bytes: &[u8],
+    stage: &'static str,
+) -> RuntimeResult<()> {
+    let mut chunks = bytes.chunks_exact(2);
+    for chunk in &mut chunks {
+        output.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    if !chunks.remainder().is_empty() {
+        return Err(RuntimeError::new(
+            stage,
+            false,
+            "invalid 16-bit tile region byte alignment",
+        ));
+    }
+    Ok(())
 }
 
 fn checked_region_row_pitch(
@@ -985,25 +1059,6 @@ fn png_output_color_type(
     }
 }
 
-fn convert_png_region_to_native_endian(
-    region: &mut [u8],
-    stage: &'static str,
-) -> RuntimeResult<()> {
-    let mut chunks = region.chunks_exact_mut(2);
-    for chunk in &mut chunks {
-        let value = u16::from_be_bytes([chunk[0], chunk[1]]);
-        chunk.copy_from_slice(&value.to_ne_bytes());
-    }
-    if !chunks.into_remainder().is_empty() {
-        return Err(RuntimeError::new(
-            stage,
-            false,
-            "invalid PNG 16-bit region byte alignment",
-        ));
-    }
-    Ok(())
-}
-
 fn dynamic_image_from_region(
     region: Vec<u8>,
     width: u32,
@@ -1015,49 +1070,17 @@ fn dynamic_image_from_region(
         image::ColorType::L8 => image::GrayImage::from_raw(width, height, region)
             .map(DynamicImage::ImageLuma8)
             .ok_or_else(|| RuntimeError::new(stage, false, "invalid L8 tile region buffer")),
-        image::ColorType::L16 => u16_image_from_region::<image::Luma<u16>>(
-            region,
-            width,
-            height,
-            DynamicImage::ImageLuma16,
-            "L16",
-            stage,
-        ),
         image::ColorType::La8 => {
             image::ImageBuffer::<image::LumaA<u8>, Vec<u8>>::from_raw(width, height, region)
                 .map(DynamicImage::ImageLumaA8)
                 .ok_or_else(|| RuntimeError::new(stage, false, "invalid LA8 tile region buffer"))
         }
-        image::ColorType::La16 => u16_image_from_region::<image::LumaA<u16>>(
-            region,
-            width,
-            height,
-            DynamicImage::ImageLumaA16,
-            "LA16",
-            stage,
-        ),
         image::ColorType::Rgb8 => image::RgbImage::from_raw(width, height, region)
             .map(DynamicImage::ImageRgb8)
             .ok_or_else(|| RuntimeError::new(stage, false, "invalid RGB tile region buffer")),
-        image::ColorType::Rgb16 => u16_image_from_region::<image::Rgb<u16>>(
-            region,
-            width,
-            height,
-            DynamicImage::ImageRgb16,
-            "RGB16",
-            stage,
-        ),
         image::ColorType::Rgba8 => image::RgbaImage::from_raw(width, height, region)
             .map(DynamicImage::ImageRgba8)
             .ok_or_else(|| RuntimeError::new(stage, false, "invalid RGBA tile region buffer")),
-        image::ColorType::Rgba16 => u16_image_from_region::<image::Rgba<u16>>(
-            region,
-            width,
-            height,
-            DynamicImage::ImageRgba16,
-            "RGBA16",
-            stage,
-        ),
         other => Err(RuntimeError::new(
             stage,
             false,
@@ -1066,34 +1089,45 @@ fn dynamic_image_from_region(
     }
 }
 
-fn u16_image_from_region<P>(
-    region: Vec<u8>,
+fn dynamic_u16_image_from_region(
+    pixels: Vec<u16>,
     width: u32,
     height: u32,
-    wrap: fn(image::ImageBuffer<P, Vec<u16>>) -> DynamicImage,
-    label: &'static str,
+    color_type: image::ColorType,
     stage: &'static str,
-) -> RuntimeResult<DynamicImage>
-where
-    P: image::Pixel<Subpixel = u16> + 'static,
-{
-    let mut pixels = Vec::with_capacity(region.len() / 2);
-    let mut chunks = region.chunks_exact(2);
-    for chunk in &mut chunks {
-        pixels.push(u16::from_ne_bytes([chunk[0], chunk[1]]));
+) -> RuntimeResult<DynamicImage> {
+    macro_rules! wrap_u16_image {
+        ($pixel:ty, $variant:path, $label:literal) => {
+            image::ImageBuffer::<$pixel, Vec<u16>>::from_raw(width, height, pixels)
+                .map($variant)
+                .ok_or_else(|| {
+                    RuntimeError::new(
+                        stage,
+                        false,
+                        concat!("invalid ", $label, " tile region buffer"),
+                    )
+                })
+        };
     }
-    if !chunks.remainder().is_empty() {
-        return Err(RuntimeError::new(
+    match color_type {
+        image::ColorType::L16 => {
+            wrap_u16_image!(image::Luma<u16>, DynamicImage::ImageLuma16, "L16")
+        }
+        image::ColorType::La16 => {
+            wrap_u16_image!(image::LumaA<u16>, DynamicImage::ImageLumaA16, "LA16")
+        }
+        image::ColorType::Rgb16 => {
+            wrap_u16_image!(image::Rgb<u16>, DynamicImage::ImageRgb16, "RGB16")
+        }
+        image::ColorType::Rgba16 => {
+            wrap_u16_image!(image::Rgba<u16>, DynamicImage::ImageRgba16, "RGBA16")
+        }
+        other => Err(RuntimeError::new(
             stage,
             false,
-            format!("invalid {label} tile region byte alignment"),
-        ));
+            format!("unsupported 16-bit tile region color type: {other:?}"),
+        )),
     }
-    image::ImageBuffer::<P, Vec<u16>>::from_raw(width, height, pixels)
-        .map(wrap)
-        .ok_or_else(|| {
-            RuntimeError::new(stage, false, format!("invalid {label} tile region buffer"))
-        })
 }
 
 fn decode_extra_decoder<D>(
@@ -1265,6 +1299,7 @@ fn read_wbmp_integer(bytes: &[u8], offset: usize) -> RuntimeResult<(u32, usize)>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::GenericImageView;
 
     #[test]
     fn descriptor_table_defines_stable_format_order_and_codes() {
@@ -1448,6 +1483,98 @@ mod tests {
         .expect_err("full decoded row must obey the region allocation limit");
 
         assert!(error.message.contains("row decoded bytes exceed limit"));
+    }
+
+    #[test]
+    fn png_region_decode_rejects_combined_row_and_region_peak() {
+        let source = image::RgbaImage::new(16, 2);
+        let mut cursor = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(source)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .expect("PNG fixture should encode");
+
+        let error = decode_png_region_rows(
+            &cursor.into_inner(),
+            RuntimeImageRegion {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 2,
+            },
+            96,
+            "processor",
+            "PNG tile",
+        )
+        .expect_err("PNG row and region buffers must fit one peak budget");
+
+        assert!(error
+            .message
+            .contains("row and region peak bytes exceed limit"));
+    }
+
+    #[test]
+    fn png_u16_region_decode_uses_one_region_output_buffer() {
+        let source = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_fn(4, 2, |x, y| {
+            image::Rgba([x as u16 + 1, y as u16 + 10, 0x1234, 0xffff])
+        });
+        let mut cursor = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba16(source)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .expect("16-bit PNG fixture should encode");
+
+        let decoded = decode_png_region_rows(
+            &cursor.into_inner(),
+            RuntimeImageRegion {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 2,
+            },
+            96,
+            "processor",
+            "16-bit PNG tile",
+        )
+        .expect("16-bit PNG region should not require a duplicate conversion buffer");
+
+        assert_eq!(decoded.dimensions(), (4, 2));
+        assert_eq!(decoded.color(), image::ColorType::Rgba16);
+        let rgba = decoded.to_rgba16();
+        assert_eq!(rgba.get_pixel(0, 0).0, [1, 10, 0x1234, 0xffff]);
+        assert_eq!(rgba.get_pixel(3, 1).0, [4, 11, 0x1234, 0xffff]);
+    }
+
+    #[test]
+    fn farbfeld_region_decode_uses_one_region_output_buffer() {
+        let mut bytes = b"farbfeld".to_vec();
+        bytes.extend_from_slice(&2_u32.to_be_bytes());
+        bytes.extend_from_slice(&2_u32.to_be_bytes());
+        for y in 0..2_u16 {
+            for x in 0..2_u16 {
+                for channel in [x + 1, y + 10, 0x1234, 0xffff] {
+                    bytes.extend_from_slice(&channel.to_be_bytes());
+                }
+            }
+        }
+
+        let decoded = decode_image_crate_farbfeld_region(
+            &bytes,
+            RuntimeImageRegion {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            32,
+            "processor",
+            "Farbfeld tile",
+        )
+        .expect("Farbfeld region should decode directly into its u16 output buffer");
+
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.color(), image::ColorType::Rgba16);
+        let rgba = decoded.to_rgba16();
+        assert_eq!(rgba.get_pixel(0, 0).0, [1, 10, 0x1234, 0xffff]);
+        assert_eq!(rgba.get_pixel(1, 1).0, [2, 11, 0x1234, 0xffff]);
     }
 
     #[test]

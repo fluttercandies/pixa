@@ -3447,6 +3447,7 @@ fn apply_processor_chain_for_request(
             progress_sink,
         )?;
         ensure_not_cancelled(cancel_token)?;
+        validate_tile_processor_allocations(&input.image, tile, &request.limits)?;
         let image = apply_tile_processor(&input.image, tile)?;
         ensure_not_cancelled(cancel_token)?;
         validate_processor_dimensions(&image, &request.limits)?;
@@ -3508,6 +3509,7 @@ fn encode_png_variant(
 ) -> RuntimeResult<Vec<u8>> {
     // Processed variants are shared cache artifacts; normalize decoder-specific
     // color types before encoding so future backends do not leak into PNG output.
+    validate_rgba_normalization_allocation(&image, stage, label, max_output_bytes)?;
     let rgba = image.into_rgba8();
     let (width, height) = rgba.dimensions();
     let mut output = BoundedBytesWriter::new(max_output_bytes);
@@ -3522,6 +3524,53 @@ fn encode_png_variant(
             RuntimeError::new(stage, false, format!("failed to encode {label}: {error}"))
         })?;
     Ok(output.into_inner())
+}
+
+fn validate_rgba_normalization_allocation(
+    image: &image::DynamicImage,
+    stage: &'static str,
+    label: &'static str,
+    max_output_bytes: usize,
+) -> RuntimeResult<()> {
+    let pixels = u64::from(image.width())
+        .checked_mul(u64::from(image.height()))
+        .ok_or_else(|| RuntimeError::new(stage, false, format!("{label} pixel count overflows")))?;
+    let rgba_bytes = pixels
+        .checked_mul(4)
+        .ok_or_else(|| RuntimeError::new(stage, false, format!("{label} RGBA bytes overflow")))?;
+    let max_output_bytes = max_output_bytes as u64;
+    if rgba_bytes > max_output_bytes {
+        return Err(RuntimeError::new(
+            stage,
+            false,
+            format!(
+                "{label} RGBA normalization bytes exceed limit: {rgba_bytes} > {max_output_bytes}"
+            ),
+        ));
+    }
+    if image.color() == image::ColorType::Rgba8 {
+        return Ok(());
+    }
+    let input_bytes = pixels
+        .checked_mul(u64::from(image.color().bytes_per_pixel()))
+        .ok_or_else(|| RuntimeError::new(stage, false, format!("{label} input bytes overflow")))?;
+    let peak_bytes = input_bytes.checked_add(rgba_bytes).ok_or_else(|| {
+        RuntimeError::new(
+            stage,
+            false,
+            format!("{label} RGBA normalization peak bytes overflow"),
+        )
+    })?;
+    if peak_bytes > max_output_bytes {
+        return Err(RuntimeError::new(
+            stage,
+            false,
+            format!(
+                "{label} RGBA normalization peak bytes exceed limit: {peak_bytes} > {max_output_bytes}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn single_tile_processor(processors: &[RuntimeProcessor]) -> Option<TileSpec> {
@@ -3588,11 +3637,16 @@ fn try_apply_runtime_plugin_tile_processor(
     } else {
         1
     };
-    let plugin_tile = if orientation == 1 {
-        tile
+    let plugin_tile = if let Some(format) = format {
+        let (source_width, source_height) = format.dimensions(bytes)?;
+        if orientation == 1 {
+            validate_tile_spec_for_dimensions(tile, source_width, source_height)?;
+            tile
+        } else {
+            map_oriented_tile_to_source(tile, source_width, source_height, orientation)?
+        }
     } else {
-        let (source_width, source_height) = RuntimeImageFormat::Jpeg.dimensions(bytes)?;
-        map_oriented_tile_to_source(tile, source_width, source_height, orientation)?
+        tile
     };
     let plugin_descriptor = if plugin_tile == tile {
         Cow::Borrowed(descriptor.as_str())
@@ -3836,6 +3890,25 @@ fn try_apply_encoded_region_tile_processor(
     limits: &RuntimeLimits,
     progress_sink: Option<&dyn RuntimeProgressSink>,
 ) -> RuntimeResult<Option<Vec<u8>>> {
+    try_apply_encoded_region_tile_processor_with_backend(
+        bytes,
+        spec,
+        limits,
+        progress_sink,
+        |image, spec| Ok(image.resize_exact(spec.decoded_width, spec.decoded_height, spec.filter)),
+    )
+}
+
+fn try_apply_encoded_region_tile_processor_with_backend<F>(
+    bytes: &[u8],
+    spec: TileSpec,
+    limits: &RuntimeLimits,
+    progress_sink: Option<&dyn RuntimeProgressSink>,
+    resize_backend: F,
+) -> RuntimeResult<Option<Vec<u8>>>
+where
+    F: FnOnce(&image::DynamicImage, TileSpec) -> RuntimeResult<image::DynamicImage>,
+{
     let Some(format) = sniff_image_format(bytes) else {
         return Ok(None);
     };
@@ -3880,7 +3953,8 @@ fn try_apply_encoded_region_tile_processor(
     let image = if spec.width == spec.decoded_width && spec.height == spec.decoded_height {
         image
     } else {
-        image.resize_exact(spec.decoded_width, spec.decoded_height, spec.filter)
+        validate_region_tile_resize_allocations(&image, spec, limits)?;
+        resize_backend(&image, spec)?
     };
     validate_processor_dimensions(&image, limits)?;
     let encoded = encode_processor_output(image, limits)?;
@@ -3893,6 +3967,54 @@ fn try_apply_encoded_region_tile_processor(
         .with_bytes(encoded.len(), Some(encoded.len())),
     );
     Ok(Some(encoded))
+}
+
+fn validate_region_tile_resize_allocations(
+    image: &image::DynamicImage,
+    spec: TileSpec,
+    limits: &RuntimeLimits,
+) -> RuntimeResult<()> {
+    if image.dimensions() != (spec.width, spec.height) {
+        return Err(RuntimeError::new(
+            "processor",
+            false,
+            "tile region decoder returned unexpected dimensions",
+        ));
+    }
+    let bytes_per_pixel = u64::from(image.color().bytes_per_pixel());
+    validate_processor_allocation(
+        spec.decoded_width,
+        spec.decoded_height,
+        bytes_per_pixel,
+        "processor output decoded bytes",
+        limits,
+    )?;
+    validate_processor_allocation(
+        spec.width,
+        spec.decoded_height,
+        16,
+        "processor resize scratch bytes",
+        limits,
+    )?;
+    let region_bytes = processor_allocation_byte_count(spec.width, spec.height, bytes_per_pixel)?;
+    let scratch_bytes = processor_allocation_byte_count(spec.width, spec.decoded_height, 16)?;
+    let output_bytes =
+        processor_allocation_byte_count(spec.decoded_width, spec.decoded_height, bytes_per_pixel)?;
+    let peak_bytes = region_bytes
+        .checked_add(scratch_bytes)
+        .and_then(|bytes| bytes.checked_add(output_bytes))
+        .ok_or_else(|| {
+            RuntimeError::new(
+                "processor",
+                false,
+                "processor region tile resize peak bytes overflow",
+            )
+        })?;
+    validate_processor_byte_limit(
+        peak_bytes,
+        "processor region tile resize peak bytes",
+        limits,
+    )
 }
 
 fn validate_tile_full_decode_fallback_budget(
@@ -3988,6 +4110,28 @@ fn apply_processor(
     processor: &RuntimeProcessor,
     limits: &RuntimeLimits,
 ) -> RuntimeResult<image::DynamicImage> {
+    apply_processor_with_backend(image, processor, limits, apply_processor_backend)
+}
+
+fn apply_processor_with_backend<F>(
+    image: image::DynamicImage,
+    processor: &RuntimeProcessor,
+    limits: &RuntimeLimits,
+    backend: F,
+) -> RuntimeResult<image::DynamicImage>
+where
+    F: FnOnce(image::DynamicImage, &RuntimeProcessor) -> RuntimeResult<image::DynamicImage>,
+{
+    validate_processor_backend_allocations(&image, processor, limits)?;
+    let processed = backend(image, processor)?;
+    validate_processor_dimensions(&processed, limits)?;
+    Ok(processed)
+}
+
+fn apply_processor_backend(
+    image: image::DynamicImage,
+    processor: &RuntimeProcessor,
+) -> RuntimeResult<image::DynamicImage> {
     let processed = match *processor {
         RuntimeProcessor::Resize {
             width,
@@ -4047,8 +4191,216 @@ fn apply_processor(
         RuntimeProcessor::Unsharpen { sigma, threshold } => image.unsharpen(sigma, threshold),
         RuntimeProcessor::Watermark(ref spec) => apply_watermark_processor(image, spec),
     };
-    validate_processor_dimensions(&processed, limits)?;
     Ok(processed)
+}
+
+fn processor_allocation_dimensions(
+    image: &image::DynamicImage,
+    processor: &RuntimeProcessor,
+) -> RuntimeResult<(u32, u32)> {
+    let (source_width, source_height) = image.dimensions();
+    let dimensions = match *processor {
+        RuntimeProcessor::Resize {
+            width,
+            height,
+            mode,
+            ..
+        } => match (width, height, mode) {
+            (Some(width), Some(height), ResizeMode::Exact) => (width, height),
+            (Some(width), Some(height), ResizeMode::Fit) => {
+                processor_resize_dimensions(source_width, source_height, width, height, false)
+            }
+            (Some(width), None, _) => (width, scaled_dimension(source_height, width, source_width)),
+            (None, Some(height), _) => (
+                scaled_dimension(source_width, height, source_height),
+                height,
+            ),
+            (None, None, _) => (source_width, source_height),
+        },
+        RuntimeProcessor::ResizeToFill { width, height, .. } => {
+            processor_resize_dimensions(source_width, source_height, width, height, true)
+        }
+        RuntimeProcessor::Thumbnail { width, height } => {
+            if width >= source_width && height >= source_height {
+                (source_width, source_height)
+            } else {
+                processor_resize_dimensions(source_width, source_height, width, height, false)
+            }
+        }
+        RuntimeProcessor::ThumbnailExact { width, height } => (width, height),
+        RuntimeProcessor::Crop {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            let end_x = x
+                .checked_add(width)
+                .ok_or_else(|| RuntimeError::new("processor", false, "crop x + width overflows"))?;
+            let end_y = y.checked_add(height).ok_or_else(|| {
+                RuntimeError::new("processor", false, "crop y + height overflows")
+            })?;
+            if end_x > source_width || end_y > source_height {
+                return processor_descriptor_error("crop rectangle exceeds image bounds");
+            }
+            (width, height)
+        }
+        RuntimeProcessor::Tile(spec) => {
+            validate_tile_spec_for_dimensions(spec, source_width, source_height)?;
+            (spec.decoded_width, spec.decoded_height)
+        }
+        RuntimeProcessor::Rotate { degrees: 90 | 270 } => (source_height, source_width),
+        _ => (source_width, source_height),
+    };
+    Ok(dimensions)
+}
+
+fn validate_processor_backend_allocations(
+    image: &image::DynamicImage,
+    processor: &RuntimeProcessor,
+    limits: &RuntimeLimits,
+) -> RuntimeResult<()> {
+    if let RuntimeProcessor::Tile(spec) = *processor {
+        return validate_tile_processor_allocations(image, spec, limits);
+    }
+    let (allocation_width, allocation_height) = processor_allocation_dimensions(image, processor)?;
+    let output_bytes_per_pixel = u64::from(processor_output_bytes_per_pixel(image, processor));
+    validate_processor_allocation(
+        allocation_width,
+        allocation_height,
+        output_bytes_per_pixel,
+        "processor output decoded bytes",
+        limits,
+    )?;
+    let output_bytes = processor_allocation_byte_count(
+        allocation_width,
+        allocation_height,
+        output_bytes_per_pixel,
+    )?;
+    if matches!(
+        processor,
+        RuntimeProcessor::Resize { .. } | RuntimeProcessor::ResizeToFill { .. }
+    ) && (allocation_width, allocation_height) != image.dimensions()
+    {
+        validate_processor_allocation(
+            image.width(),
+            allocation_height,
+            16,
+            "processor resize scratch bytes",
+            limits,
+        )?;
+        let scratch_bytes = processor_allocation_byte_count(image.width(), allocation_height, 16)?;
+        let peak_bytes = scratch_bytes.checked_add(output_bytes).ok_or_else(|| {
+            RuntimeError::new("processor", false, "processor resize peak bytes overflow")
+        })?;
+        validate_processor_byte_limit(peak_bytes, "processor resize peak bytes", limits)?;
+    }
+    if let RuntimeProcessor::ResizeToFill { width, height, .. } = *processor {
+        validate_processor_allocation(
+            width,
+            height,
+            output_bytes_per_pixel,
+            "processor output decoded bytes",
+            limits,
+        )?;
+        let final_bytes = processor_allocation_byte_count(width, height, output_bytes_per_pixel)?;
+        let peak_bytes = output_bytes.checked_add(final_bytes).ok_or_else(|| {
+            RuntimeError::new(
+                "processor",
+                false,
+                "processor resize-to-fill peak bytes overflow",
+            )
+        })?;
+        validate_processor_byte_limit(peak_bytes, "processor resize-to-fill peak bytes", limits)?;
+    }
+    Ok(())
+}
+
+fn validate_tile_processor_allocations(
+    image: &image::DynamicImage,
+    spec: TileSpec,
+    limits: &RuntimeLimits,
+) -> RuntimeResult<()> {
+    validate_tile_spec_for_dimensions(spec, image.width(), image.height())?;
+    validate_processor_allocation(
+        spec.width,
+        spec.height,
+        4,
+        "processor tile crop bytes",
+        limits,
+    )?;
+    validate_processor_allocation(
+        spec.decoded_width,
+        spec.decoded_height,
+        4,
+        "processor output decoded bytes",
+        limits,
+    )?;
+    if (spec.width, spec.height) != (spec.decoded_width, spec.decoded_height) {
+        validate_processor_allocation(
+            spec.width,
+            spec.decoded_height,
+            16,
+            "processor resize scratch bytes",
+            limits,
+        )?;
+        let crop_bytes = processor_allocation_byte_count(spec.width, spec.height, 4)?;
+        let scratch_bytes = processor_allocation_byte_count(spec.width, spec.decoded_height, 16)?;
+        let output_bytes =
+            processor_allocation_byte_count(spec.decoded_width, spec.decoded_height, 4)?;
+        let peak_bytes = crop_bytes
+            .checked_add(scratch_bytes)
+            .and_then(|bytes| bytes.checked_add(output_bytes))
+            .ok_or_else(|| {
+                RuntimeError::new(
+                    "processor",
+                    false,
+                    "processor tile resize peak bytes overflow",
+                )
+            })?;
+        validate_processor_byte_limit(peak_bytes, "processor tile resize peak bytes", limits)?;
+    }
+    Ok(())
+}
+
+fn processor_output_bytes_per_pixel(
+    image: &image::DynamicImage,
+    processor: &RuntimeProcessor,
+) -> u8 {
+    match processor {
+        RuntimeProcessor::Tile(_) | RuntimeProcessor::Watermark(_) => 4,
+        _ => image.color().bytes_per_pixel(),
+    }
+}
+
+fn processor_resize_dimensions(
+    width: u32,
+    height: u32,
+    target_width: u32,
+    target_height: u32,
+    fill: bool,
+) -> (u32, u32) {
+    let width_ratio = f64::from(target_width) / f64::from(width);
+    let height_ratio = f64::from(target_height) / f64::from(height);
+    let ratio = if fill {
+        f64::max(width_ratio, height_ratio)
+    } else {
+        f64::min(width_ratio, height_ratio)
+    };
+    let resized_width = (f64::from(width) * ratio).round().max(1.0) as u64;
+    let resized_height = (f64::from(height) * ratio).round().max(1.0) as u64;
+    if resized_width > u64::from(u32::MAX) {
+        let ratio = f64::from(u32::MAX) / f64::from(width);
+        (
+            u32::MAX,
+            ((f64::from(height) * ratio).round() as u32).max(1),
+        )
+    } else if resized_height > u64::from(u32::MAX) {
+        let ratio = f64::from(u32::MAX) / f64::from(height);
+        (((f64::from(width) * ratio).round() as u32).max(1), u32::MAX)
+    } else {
+        (resized_width as u32, resized_height as u32)
+    }
 }
 
 fn apply_tile_processor(
@@ -4058,11 +4410,12 @@ fn apply_tile_processor(
     let (image_width, image_height) = image.dimensions();
     validate_tile_spec_for_dimensions(spec, image_width, image_height)?;
     let view = image::imageops::crop_imm(image, spec.x, spec.y, spec.width, spec.height);
+    let cropped = view.to_image();
     let rgba = if spec.width == spec.decoded_width && spec.height == spec.decoded_height {
-        view.to_image()
+        cropped
     } else {
         image::imageops::resize(
-            view.inner(),
+            &cropped,
             spec.decoded_width,
             spec.decoded_height,
             spec.filter,
@@ -4135,7 +4488,13 @@ fn validate_processor_dimensions(
     limits: &RuntimeLimits,
 ) -> RuntimeResult<()> {
     let (width, height) = image.dimensions();
-    validate_processor_target_dimensions(width, height, limits)
+    validate_processor_allocation(
+        width,
+        height,
+        u64::from(image.color().bytes_per_pixel()),
+        "processor output decoded bytes",
+        limits,
+    )
 }
 
 fn validate_processor_target_dimensions(
@@ -4143,18 +4502,53 @@ fn validate_processor_target_dimensions(
     height: u32,
     limits: &RuntimeLimits,
 ) -> RuntimeResult<()> {
+    validate_processor_allocation(
+        width,
+        height,
+        MAX_DYNAMIC_IMAGE_BYTES_PER_PIXEL as u64,
+        "processor output decoded bytes",
+        limits,
+    )
+}
+
+fn validate_processor_allocation(
+    width: u32,
+    height: u32,
+    bytes_per_pixel: u64,
+    allocation_name: &'static str,
+    limits: &RuntimeLimits,
+) -> RuntimeResult<()> {
     let pixels =
         validate_decoded_pixel_count("processor", width, height, limits.max_decoded_pixels)?;
-    let estimated_rgba_bytes = pixels
-        .checked_mul(4)
+    let allocation_bytes = pixels
+        .checked_mul(bytes_per_pixel)
         .ok_or_else(|| RuntimeError::new("processor", false, "processor output bytes overflow"))?;
-    if estimated_rgba_bytes > limits.max_processor_output_bytes as u64 {
+    validate_processor_byte_limit(allocation_bytes, allocation_name, limits)
+}
+
+fn processor_allocation_byte_count(
+    width: u32,
+    height: u32,
+    bytes_per_pixel: u64,
+) -> RuntimeResult<u64> {
+    u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
+        .ok_or_else(|| RuntimeError::new("processor", false, "processor allocation bytes overflow"))
+}
+
+fn validate_processor_byte_limit(
+    allocation_bytes: u64,
+    allocation_name: &'static str,
+    limits: &RuntimeLimits,
+) -> RuntimeResult<()> {
+    if allocation_bytes > limits.max_processor_output_bytes as u64 {
         return Err(RuntimeError::new(
             "processor",
             false,
             format!(
-                "processor output decoded bytes exceed limit ({}>{})",
-                estimated_rgba_bytes, limits.max_processor_output_bytes
+                "{allocation_name} exceed limit ({}>{})",
+                allocation_bytes, limits.max_processor_output_bytes,
             ),
         ));
     }
@@ -6900,6 +7294,228 @@ mod tests {
     }
 
     #[test]
+    fn processor_resize_rejects_target_budget_before_backend_allocation() {
+        let backend_called = AtomicBool::new(false);
+        let processor = RuntimeProcessor::Resize {
+            width: Some(2),
+            height: Some(2),
+            mode: ResizeMode::Exact,
+            filter: image::imageops::FilterType::Nearest,
+        };
+        let limits = RuntimeLimits {
+            max_decoded_pixels: 4,
+            max_processor_output_bytes: 15,
+            ..RuntimeLimits::default()
+        };
+
+        let error = apply_processor_with_backend(
+            image::DynamicImage::new_rgba8(1, 1),
+            &processor,
+            &limits,
+            |image, _| {
+                backend_called.store(true, Ordering::Relaxed);
+                Ok(image)
+            },
+        )
+        .expect_err("processor output budget must reject before resize allocation");
+
+        assert_eq!(error.stage, "processor");
+        assert!(error.message.contains("output decoded bytes exceed limit"));
+        assert!(!backend_called.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn resize_to_fill_rejects_intermediate_budget_before_backend_allocation() {
+        let backend_called = AtomicBool::new(false);
+        let processor = RuntimeProcessor::ResizeToFill {
+            width: 10,
+            height: 10,
+            filter: image::imageops::FilterType::Nearest,
+        };
+        let limits = RuntimeLimits {
+            max_decoded_pixels: 100,
+            max_processor_output_bytes: usize::MAX,
+            ..RuntimeLimits::default()
+        };
+
+        let error = apply_processor_with_backend(
+            image::DynamicImage::new_rgba8(1, 100),
+            &processor,
+            &limits,
+            |image, _| {
+                backend_called.store(true, Ordering::Relaxed);
+                Ok(image)
+            },
+        )
+        .expect_err("resize-to-fill intermediate must be bounded before allocation");
+
+        assert_eq!(error.stage, "processor");
+        assert!(error.message.contains("decoded pixel count exceeds limit"));
+        assert!(!backend_called.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn processor_resize_rejects_float_scratch_before_backend_allocation() {
+        let backend_called = AtomicBool::new(false);
+        let processor = RuntimeProcessor::Resize {
+            width: Some(1),
+            height: Some(100_000),
+            mode: ResizeMode::Exact,
+            filter: image::imageops::FilterType::Nearest,
+        };
+        let limits = RuntimeLimits {
+            max_decoded_pixels: u64::MAX,
+            max_processor_output_bytes: 1024 * 1024,
+            ..RuntimeLimits::default()
+        };
+
+        let error = apply_processor_with_backend(
+            image::DynamicImage::new_rgba8(100_000, 1),
+            &processor,
+            &limits,
+            |image, _| {
+                backend_called.store(true, Ordering::Relaxed);
+                Ok(image)
+            },
+        )
+        .expect_err("resize float scratch must be bounded before allocation");
+
+        assert_eq!(error.stage, "processor");
+        assert!(
+            error.message.contains("scratch bytes exceed limit"),
+            "{}",
+            error.message
+        );
+        assert!(!backend_called.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn processor_resize_rejects_combined_peak_before_backend_allocation() {
+        let backend_called = AtomicBool::new(false);
+        let processor = RuntimeProcessor::Resize {
+            width: Some(100),
+            height: Some(100),
+            mode: ResizeMode::Exact,
+            filter: image::imageops::FilterType::Nearest,
+        };
+        let limits = RuntimeLimits {
+            max_decoded_pixels: 10_000,
+            max_processor_output_bytes: 180_000,
+            ..RuntimeLimits::default()
+        };
+
+        let error = apply_processor_with_backend(
+            image::DynamicImage::new_rgba8(100, 50),
+            &processor,
+            &limits,
+            |image, _| {
+                backend_called.store(true, Ordering::Relaxed);
+                Ok(image)
+            },
+        )
+        .expect_err("resize scratch and output peak must be bounded before allocation");
+
+        assert_eq!(error.stage, "processor");
+        assert!(error.message.contains("peak bytes exceed limit"));
+        assert!(!backend_called.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn processor_tile_rejects_float_scratch_before_backend_allocation() {
+        let backend_called = AtomicBool::new(false);
+        let processor = RuntimeProcessor::Tile(TileSpec {
+            x: 0,
+            y: 0,
+            width: 100_000,
+            height: 1,
+            decoded_width: 1,
+            decoded_height: 100_000,
+            filter: image::imageops::FilterType::Nearest,
+        });
+        let limits = RuntimeLimits {
+            max_decoded_pixels: u64::MAX,
+            max_processor_output_bytes: 1024 * 1024,
+            ..RuntimeLimits::default()
+        };
+
+        let error = apply_processor_with_backend(
+            image::DynamicImage::new_rgba8(100_000, 1),
+            &processor,
+            &limits,
+            |_, _| {
+                backend_called.store(true, Ordering::Relaxed);
+                Ok(image::DynamicImage::new_rgba8(1, 100_000))
+            },
+        )
+        .expect_err("tile float scratch must be bounded before backend allocation");
+
+        assert_eq!(error.stage, "processor");
+        assert!(error.message.contains("scratch bytes exceed limit"));
+        assert!(!backend_called.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn processor_crop_uses_dynamic_image_pixel_width_before_backend_allocation() {
+        let backend_called = AtomicBool::new(false);
+        let processor = RuntimeProcessor::Crop {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        let limits = RuntimeLimits {
+            max_decoded_pixels: 4,
+            max_processor_output_bytes: 63,
+            ..RuntimeLimits::default()
+        };
+        let image = image::DynamicImage::ImageRgba32F(image::Rgba32FImage::new(2, 2));
+
+        let error = apply_processor_with_backend(image, &processor, &limits, |image, _| {
+            backend_called.store(true, Ordering::Relaxed);
+            Ok(image)
+        })
+        .expect_err("float crop bytes must be bounded before allocation");
+
+        assert_eq!(error.stage, "processor");
+        assert!(error.message.contains("output decoded bytes exceed limit"));
+        assert!(!backend_called.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn processor_encode_rejects_rgba_normalization_allocation() {
+        let limits = RuntimeLimits {
+            max_decoded_pixels: u64::MAX,
+            max_processor_output_bytes: 2 * 1024 * 1024,
+            ..RuntimeLimits::default()
+        };
+
+        let error = encode_processor_output(image::DynamicImage::new_luma8(1024, 1024), &limits)
+            .expect_err("RGBA normalization allocation must be bounded before conversion");
+
+        assert_eq!(error.stage, "processor");
+        assert!(error
+            .message
+            .contains("RGBA normalization bytes exceed limit"));
+    }
+
+    #[test]
+    fn processor_encode_rejects_input_and_rgba_normalization_peak() {
+        let limits = RuntimeLimits {
+            max_decoded_pixels: u64::MAX,
+            max_processor_output_bytes: 4_500_000,
+            ..RuntimeLimits::default()
+        };
+
+        let error = encode_processor_output(image::DynamicImage::new_luma8(1024, 1024), &limits)
+            .expect_err("input and RGBA buffers must fit the processor peak budget");
+
+        assert_eq!(error.stage, "processor");
+        assert!(error
+            .message
+            .contains("RGBA normalization peak bytes exceed limit"));
+    }
+
+    #[test]
     fn encoded_memory_hit_reapplies_encoded_and_decoded_limits() {
         let bytes = minimal_png(4, 4);
         let mut request = bytes_request(RuntimeLimits::default());
@@ -7197,6 +7813,35 @@ mod tests {
     }
 
     #[test]
+    fn tile_resize_uses_cropped_pixels_instead_of_full_source() {
+        let source =
+            image::RgbaImage::from_fn(4, 1, |x, _| image::Rgba([(x * 60) as u8, 0, 0, 255]));
+        let image = image::DynamicImage::ImageRgba8(source.clone());
+        let tile = TileSpec {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+            decoded_width: 1,
+            decoded_height: 1,
+            filter: image::imageops::FilterType::Nearest,
+        };
+        let cropped = image::imageops::crop_imm(&source, 0, 0, 2, 1).to_image();
+        let expected = image::imageops::resize(
+            &cropped,
+            tile.decoded_width,
+            tile.decoded_height,
+            tile.filter,
+        );
+
+        let processed = apply_tile_processor(&image, tile)
+            .expect("tile crop and resize should process")
+            .into_rgba8();
+
+        assert_eq!(processed, expected);
+    }
+
+    #[test]
     fn applies_bmp_tile_processor_with_guarded_full_decode_fallback() {
         let mut request = bytes_request(RuntimeLimits::default());
         request.cache_key = "processor-bmp-tile-final".to_string();
@@ -7275,6 +7920,48 @@ mod tests {
             .names()
             .iter()
             .any(|name| name == "process.regionDecode.complete"));
+    }
+
+    #[test]
+    fn region_tile_rejects_resize_scratch_before_backend_allocation() {
+        let backend_called = AtomicBool::new(false);
+        let spec = TileSpec {
+            x: 0,
+            y: 0,
+            width: 1_000,
+            height: 1,
+            decoded_width: 1,
+            decoded_height: 1_000,
+            filter: image::imageops::FilterType::Nearest,
+        };
+        let limits = RuntimeLimits {
+            max_decoded_pixels: u64::MAX,
+            max_processor_output_bytes: 1024 * 1024,
+            ..RuntimeLimits::default()
+        };
+
+        let error = try_apply_encoded_region_tile_processor_with_backend(
+            &minimal_png(1_000, 1),
+            spec,
+            &limits,
+            None,
+            |_, spec| {
+                backend_called.store(true, Ordering::Relaxed);
+                Ok(image::DynamicImage::new_rgba8(
+                    spec.decoded_width,
+                    spec.decoded_height,
+                ))
+            },
+        )
+        .expect_err("region resize scratch must be bounded before backend allocation");
+
+        assert_eq!(error.stage, "processor");
+        assert!(
+            error.message.contains("scratch bytes exceed limit"),
+            "{}",
+            error.message
+        );
+        assert!(!backend_called.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -7616,6 +8303,46 @@ mod tests {
             .names()
             .iter()
             .any(|name| name == "plugin.runtime.processor.complete"));
+        clear_plugin_registry_for_test();
+    }
+
+    #[test]
+    fn runtime_tile_plugin_rejects_out_of_bounds_crop_before_executor() {
+        let _registry_guard = plugin_registry_test_guard();
+        clear_plugin_registry_for_test();
+        let mut capabilities = RuntimePluginCapabilities::hot_path();
+        capabilities.processor = true;
+        let executor = Arc::new(StaticRuntimePluginExecutor::default());
+        register_plugin_module_with_executor(
+            RuntimePluginModule::host_linked(
+                "pixa.processor.jpeg_bounds.test",
+                "pixa_jpeg_bounds_init",
+                "rust",
+                capabilities,
+            )
+            .with_routes(RuntimePluginRoutes {
+                processor_operations: vec!["tile:jpeg".to_string()],
+                ..RuntimePluginRoutes::default()
+            }),
+            executor.clone(),
+        )
+        .expect("runtime processor route should register");
+        let mut request = bytes_request(RuntimeLimits::default());
+        request.cache_key = "processor-plugin-jpeg-bounds-final".to_string();
+        request.encoded_cache_key = "processor-plugin-jpeg-bounds-origin".to_string();
+        request.processors = vec![
+            "tile(x=63,y=0,width=2,height=1,decodedWidth=1,decodedHeight=1,filter=nearest)"
+                .to_string(),
+        ];
+
+        let error = load_image("", request, Some(&minimal_jpeg_with_orientation(64, 64, 1)))
+            .expect_err("out-of-bounds tile must fail before runtime plugin execution");
+
+        assert_eq!(error.stage, "processor");
+        assert!(error
+            .message
+            .contains("tile rectangle exceeds image bounds"));
+        assert_eq!(executor.process_count.load(Ordering::Relaxed), 0);
         clear_plugin_registry_for_test();
     }
 
