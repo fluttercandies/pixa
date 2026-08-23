@@ -11,6 +11,7 @@ import 'package:pixa/pixa.dart';
 import 'package:pixa/pixa_debug.dart';
 import 'package:pixa/pixa_plugins.dart';
 import 'package:pixa/src/image_format_catalog.dart';
+import 'package:pixa/src/request_load_policy.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -232,6 +233,124 @@ void main() {
       '${avgNs.toStringAsFixed(1)},$checksum',
     );
     expect(avgNs, lessThan(maxAvgNs));
+  });
+
+  test('provider semantic rebuild identity hot path benchmark', () {
+    final int iterations = _envInt('PIXA_BENCH_PROVIDER_REBUILD_ITERS', 20000);
+    final int maxFactoryAvgNs = _envInt(
+      'PIXA_BENCH_PROVIDER_FACTORY_MAX_AVG_NS',
+      15000,
+    );
+    final int maxCopyWithAvgNs = _envInt(
+      'PIXA_BENCH_PROVIDER_COPY_WITH_MAX_AVG_NS',
+      8000,
+    );
+    final PixaRequest base = PixaRequest.network(
+      'https://images.example.test/gallery/cover.jpg',
+      targetSize: const PixaTargetSize(width: 360, height: 540),
+      cachePolicy: const PixaCachePolicy.public(maxAge: Duration(days: 7)),
+      retryPolicy: const PixaRetryPolicy.exponential(maxAttempts: 3),
+    );
+    final PixaRequestLoadPolicyKey basePolicy =
+        PixaRequestLoadPolicyKey.fromRequest(base);
+
+    final Stopwatch factoryConstruction = Stopwatch()..start();
+    final List<PixaRequest> factoryRequests = List<PixaRequest>.generate(
+      iterations,
+      (_) => PixaRequest.network(
+        'https://images.example.test/gallery/cover.jpg',
+        targetSize: const PixaTargetSize(width: 360, height: 540),
+        cachePolicy: const PixaCachePolicy.public(maxAge: Duration(days: 7)),
+        retryPolicy: const PixaRetryPolicy.exponential(maxAttempts: 3),
+      ),
+      growable: false,
+    );
+    factoryConstruction.stop();
+    final Stopwatch factoryPolicy = Stopwatch()..start();
+    final List<PixaRequestLoadPolicyKey> factoryPolicies =
+        List<PixaRequestLoadPolicyKey>.generate(
+          iterations,
+          (int index) =>
+              PixaRequestLoadPolicyKey.fromRequest(factoryRequests[index]),
+          growable: false,
+        );
+    factoryPolicy.stop();
+    var factoryReuses = 0;
+    final Stopwatch factoryColdIdentity = Stopwatch()..start();
+    for (var index = 0; index < iterations; index += 1) {
+      if (base == factoryRequests[index] &&
+          basePolicy == factoryPolicies[index]) {
+        factoryReuses += 1;
+      }
+    }
+    factoryColdIdentity.stop();
+    final Stopwatch factoryWarmIdentity = Stopwatch()..start();
+    for (final PixaRequest request in factoryRequests) {
+      if (base != request) {
+        fail('Warm factory identity changed after cache-key memoization.');
+      }
+    }
+    factoryWarmIdentity.stop();
+
+    final Stopwatch copyWithConstruction = Stopwatch()..start();
+    final List<PixaRequest> copyWithRequests = List<PixaRequest>.generate(
+      iterations,
+      (_) => base.copyWith(),
+      growable: false,
+    );
+    copyWithConstruction.stop();
+    final Stopwatch copyWithPolicy = Stopwatch()..start();
+    final List<PixaRequestLoadPolicyKey> copyWithPolicies =
+        List<PixaRequestLoadPolicyKey>.generate(
+          iterations,
+          (int index) =>
+              PixaRequestLoadPolicyKey.fromRequest(copyWithRequests[index]),
+          growable: false,
+        );
+    copyWithPolicy.stop();
+    var copyWithReuses = 0;
+    final Stopwatch copyWithColdIdentity = Stopwatch()..start();
+    for (var index = 0; index < iterations; index += 1) {
+      if (base == copyWithRequests[index] &&
+          basePolicy == copyWithPolicies[index]) {
+        copyWithReuses += 1;
+      }
+    }
+    copyWithColdIdentity.stop();
+
+    final int factoryTotalMicros =
+        factoryConstruction.elapsedMicroseconds +
+        factoryPolicy.elapsedMicroseconds +
+        factoryColdIdentity.elapsedMicroseconds;
+    final int copyWithTotalMicros =
+        copyWithConstruction.elapsedMicroseconds +
+        copyWithPolicy.elapsedMicroseconds +
+        copyWithColdIdentity.elapsedMicroseconds;
+    final double factoryAvgNs = factoryTotalMicros * 1000 / iterations;
+    final double copyWithAvgNs = copyWithTotalMicros * 1000 / iterations;
+    // CSV rows include construction, policy identity, cold cache-key equality,
+    // and the memoized equality control for the public factory path.
+    // ignore: avoid_print
+    print(
+      'provider_semantic_rebuild_factory,$iterations,$factoryTotalMicros,'
+      '${factoryAvgNs.toStringAsFixed(1)},$factoryReuses,'
+      '${factoryConstruction.elapsedMicroseconds},'
+      '${factoryPolicy.elapsedMicroseconds},'
+      '${factoryColdIdentity.elapsedMicroseconds},'
+      '${factoryWarmIdentity.elapsedMicroseconds}',
+    );
+    // ignore: avoid_print
+    print(
+      'provider_semantic_rebuild_copy_with,$iterations,$copyWithTotalMicros,'
+      '${copyWithAvgNs.toStringAsFixed(1)},$copyWithReuses,'
+      '${copyWithConstruction.elapsedMicroseconds},'
+      '${copyWithPolicy.elapsedMicroseconds},'
+      '${copyWithColdIdentity.elapsedMicroseconds}',
+    );
+    expect(factoryReuses, iterations);
+    expect(copyWithReuses, iterations);
+    expect(factoryAvgNs, lessThan(maxFactoryAvgNs));
+    expect(copyWithAvgNs, lessThan(maxCopyWithAvgNs));
   });
 
   test('format route capability lookup hot path benchmark', () {

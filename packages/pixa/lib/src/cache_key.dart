@@ -6,6 +6,25 @@ import 'package:flutter/foundation.dart';
 
 import 'runtime/runtime_bridge.dart';
 
+/// Canonical request material shared by fast identity checks and cache hashing.
+@immutable
+final class PixaCacheKeyMaterial {
+  /// Snapshots the ordered top-level cache-key parts.
+  factory PixaCacheKeyMaterial.fromParts(Iterable<Object?> parts) {
+    return PixaCacheKeyMaterial._(List<Object?>.unmodifiable(parts));
+  }
+
+  const PixaCacheKeyMaterial._(this.parts);
+
+  /// Ordered values consumed by the canonical cache-key encoder.
+  final List<Object?> parts;
+
+  /// Whether both materials would encode to the same canonical bytes.
+  bool isEquivalentTo(PixaCacheKeyMaterial other) {
+    return _canonicalValuesEqual(parts, other.parts);
+  }
+}
+
 /// Stable, redacted key used by Pixa caches and Flutter ImageCache.
 @immutable
 final class PixaCacheKey {
@@ -14,9 +33,20 @@ final class PixaCacheKey {
     Iterable<Object?> parts, {
     String? debugLabel,
   }) {
-    final Uint8List material = _CanonicalCacheKeyEncoder.encode(parts);
+    return PixaCacheKey.fromMaterial(
+      PixaCacheKeyMaterial.fromParts(parts),
+      debugLabel: debugLabel,
+    );
+  }
+
+  /// Creates a key from already snapshotted canonical material.
+  factory PixaCacheKey.fromMaterial(
+    PixaCacheKeyMaterial material, {
+    String? debugLabel,
+  }) {
+    final Uint8List encoded = _CanonicalCacheKeyEncoder.encode(material.parts);
     final PixaRuntimeHashPair hashes = PixaRuntimeBridge.cacheKeyHashPair(
-      material,
+      encoded,
     );
     final String primaryHex = PixaRuntimeBridge.uint64Hex(hashes.primary);
     final String secondaryHex = PixaRuntimeBridge.uint64Hex(hashes.secondary);
@@ -54,6 +84,82 @@ final class PixaCacheKey {
 
   @override
   String toString() => debugLabel;
+}
+
+bool _canonicalValuesEqual(Object? first, Object? second) {
+  if (identical(first, second)) {
+    return true;
+  }
+  if (first == null || second == null) {
+    return false;
+  }
+  if (first is bool || second is bool) {
+    return first is bool && second is bool && first == second;
+  }
+  if (first is int || second is int) {
+    return first is int && second is int && first == second;
+  }
+  if (first is double || second is double) {
+    return first is double &&
+        second is double &&
+        _doubleBits(first) == _doubleBits(second);
+  }
+  if (first is String || second is String) {
+    return first is String && second is String && first == second;
+  }
+  if (first is Uint8List || second is Uint8List) {
+    return first is Uint8List &&
+        second is Uint8List &&
+        _byteListsEqual(first, second);
+  }
+  if (first is List || second is List) {
+    if (first is! List || second is! List || first.length != second.length) {
+      return false;
+    }
+    for (var index = 0; index < first.length; index += 1) {
+      if (!_canonicalValuesEqual(first[index], second[index])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (first is Map || second is Map) {
+    if (first is! Map || second is! Map || first.length != second.length) {
+      return false;
+    }
+    final List<MapEntry<dynamic, dynamic>> remaining = second.entries.toList();
+    for (final MapEntry<dynamic, dynamic> firstEntry in first.entries) {
+      final int match = remaining.indexWhere(
+        (MapEntry<dynamic, dynamic> secondEntry) =>
+            _canonicalValuesEqual(firstEntry.key, secondEntry.key) &&
+            _canonicalValuesEqual(firstEntry.value, secondEntry.value),
+      );
+      if (match < 0) {
+        return false;
+      }
+      remaining.removeAt(match);
+    }
+    return true;
+  }
+  return false;
+}
+
+int _doubleBits(double value) {
+  return (ByteData(
+    8,
+  )..setFloat64(0, value, Endian.big)).getUint64(0, Endian.big);
+}
+
+bool _byteListsEqual(Uint8List first, Uint8List second) {
+  if (first.length != second.length) {
+    return false;
+  }
+  for (var index = 0; index < first.length; index += 1) {
+    if (first[index] != second[index]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 final class _CanonicalCacheKeyEncoder {

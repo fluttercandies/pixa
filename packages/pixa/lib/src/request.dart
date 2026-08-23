@@ -944,8 +944,11 @@ final class PixaRequest {
   /// Stable cache key.
   PixaCacheKey get cacheKey => _pixaRequestCacheKeys[this] ??= _buildCacheKey();
 
-  PixaCacheKey _buildCacheKey() {
-    return PixaCacheKey.fromParts(<Object?>[
+  PixaCacheKeyMaterial get _cacheKeyMaterial =>
+      _pixaRequestCacheKeyMaterials[this] ??= _buildCacheKeyMaterial();
+
+  PixaCacheKeyMaterial _buildCacheKeyMaterial() {
+    return PixaCacheKeyMaterial.fromParts(<Object?>[
       cacheNamespace,
       source.cacheMaterial,
       sources
@@ -966,7 +969,14 @@ final class PixaRequest {
       cachePolicy.privateDiskCache,
       redirectPolicy.allowCrossHostRedirects,
       redirectPolicy.allowHttpsToHttp,
-    ], debugLabel: '${source.safeLabel}#$cacheNamespace');
+    ]);
+  }
+
+  PixaCacheKey _buildCacheKey() {
+    return PixaCacheKey.fromMaterial(
+      _cacheKeyMaterial,
+      debugLabel: '${source.safeLabel}#$cacheNamespace',
+    );
   }
 
   /// Stable key for the original encoded bytes before decode-size or processor variants.
@@ -1039,7 +1049,9 @@ final class PixaRequest {
 
   @override
   bool operator ==(Object other) {
-    return other is PixaRequest && other.cacheKey == cacheKey;
+    return identical(this, other) ||
+        other is PixaRequest &&
+            other._cacheKeyMaterial.isEquivalentTo(_cacheKeyMaterial);
   }
 
   @override
@@ -1374,5 +1386,7 @@ void _validatePositiveMilliseconds(Duration value, String name) {
 final Expando<PixaCacheKey> _pixaRequestCacheKeys = Expando<PixaCacheKey>(
   'PixaRequest.cacheKey',
 );
+final Expando<PixaCacheKeyMaterial> _pixaRequestCacheKeyMaterials =
+    Expando<PixaCacheKeyMaterial>('PixaRequest.cacheKeyMaterial');
 final Expando<PixaCacheKey> _pixaRequestEncodedCacheKeys =
     Expando<PixaCacheKey>('PixaRequest.encodedCacheKey');

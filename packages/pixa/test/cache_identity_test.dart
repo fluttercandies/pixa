@@ -54,6 +54,30 @@ void main() {
     expect(first, second);
   });
 
+  test('request equality mirrors canonical cache-key value semantics', () {
+    PixaRequest request(Object? value) => PixaRequest.network(
+      'https://images.test/equality.png',
+      decoderOptions: <String, Object?>{'value': value},
+    );
+
+    final PixaRequest ordered = request(<String, Object?>{'b': 2, 'a': 1});
+    final PixaRequest reordered = request(<String, Object?>{'a': 1, 'b': 2});
+    expect(ordered, reordered);
+    expect(ordered.cacheKey, reordered.cacheKey);
+    expect(ordered.hashCode, reordered.hashCode);
+
+    final List<(PixaRequest, PixaRequest)> typeDistinct =
+        <(PixaRequest, PixaRequest)>[
+          (request(1), request(1.0)),
+          (request(-0.0), request(0.0)),
+          (request(Uint8List.fromList(<int>[1, 2])), request(<int>[1, 2])),
+        ];
+    for (final (PixaRequest first, PixaRequest second) in typeDistinct) {
+      expect(first, isNot(second));
+      expect(first.cacheKey, isNot(second.cacheKey));
+    }
+  });
+
   test('cache key snapshots ordered non-List iterables', () {
     Iterable<Object?> parts() sync* {
       yield 'network';
