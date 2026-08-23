@@ -20,6 +20,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::proxy::matcher::Matcher;
 use hyper_util::rt::TokioExecutor;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -1242,6 +1243,8 @@ fn is_retryable_status(status: StatusCode) -> bool {
 }
 
 fn redact_uri(uri: &str) -> String {
+    let uri = without_uri_userinfo(uri);
+    let uri = uri.as_ref();
     let Some(query_start) = uri.find('?') else {
         return uri.to_string();
     };
@@ -1269,6 +1272,22 @@ fn redact_uri(uri: &str) -> String {
     } else {
         format!("{base}?{redacted}#{fragment}")
     }
+}
+
+fn without_uri_userinfo(uri: &str) -> Cow<'_, str> {
+    let Some(scheme_end) = uri.find("://") else {
+        return Cow::Borrowed(uri);
+    };
+    let authority_start = scheme_end + 3;
+    let authority_end = uri[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(uri.len(), |offset| authority_start + offset);
+    let authority = &uri[authority_start..authority_end];
+    let Some(userinfo_end) = authority.rfind('@') else {
+        return Cow::Borrowed(uri);
+    };
+    let host_start = authority_start + userinfo_end + 1;
+    Cow::Owned(format!("{}{}", &uri[..authority_start], &uri[host_start..]))
 }
 
 fn is_sensitive_query_name(name: &str) -> bool {
@@ -1579,11 +1598,29 @@ mod tests {
     }
 
     #[test]
+    fn redacts_uri_userinfo_without_losing_safe_authority_or_path() {
+        let redacted = redact_uri(
+            "https://user:password@example.com:8443/images/cover.jpg?token=secret&safe=image#preview",
+        );
+
+        assert_eq!(
+            redacted,
+            "https://example.com:8443/images/cover.jpg?token=<redacted>&safe=image#preview"
+        );
+        assert!(!redacted.contains("user"));
+        assert!(!redacted.contains("password"));
+        assert!(!redacted.contains("secret"));
+    }
+
+    #[test]
     fn emits_progress_with_byte_counts_and_redacted_uri() {
         let server = spawn_http_server(
             "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef".to_string(),
         );
-        let uri = format!("{}?token=secret&safe=image", server.url);
+        let uri = format!(
+            "{}?token=secret&safe=image",
+            server.url.replacen("http://", "http://user:password@", 1)
+        );
         let request = test_request(uri.clone());
         let sink = RecordingProgressSink::default();
 
@@ -1596,11 +1633,16 @@ mod tests {
         let events = sink.events();
 
         assert_eq!(fetched.bytes, b"abcdef");
+        assert!(!fetched.source_label.contains("user"));
+        assert!(!fetched.source_label.contains("password"));
+        assert!(!fetched.source_label.contains("secret"));
         assert!(events.iter().any(|event| {
             event.name == "fetch.request"
                 && event.message.as_deref().is_some_and(|message| {
                     message.contains("token=<redacted>")
                         && message.contains("safe=image")
+                        && !message.contains("user")
+                        && !message.contains("password")
                         && !message.contains("secret")
                 })
         }));
@@ -1614,7 +1656,10 @@ mod tests {
                 && event.received_bytes == Some(6)
                 && event.expected_bytes == Some(6)
                 && event.message.as_deref().is_some_and(|message| {
-                    message.contains("token=<redacted>") && !message.contains("secret")
+                    message.contains("token=<redacted>")
+                        && !message.contains("user")
+                        && !message.contains("password")
+                        && !message.contains("secret")
                 })
         }));
         server.join();
@@ -1716,14 +1761,17 @@ mod tests {
         let server = spawn_http_server(
             "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found".to_string(),
         );
-        let request = test_request(server.url.clone());
+        let uri = server.url.replacen("http://", "http://user:password@", 1);
+        let request = test_request(uri.clone());
 
-        let error = fetch(2, &request, &server.url, None, None, None)
-            .expect_err("404 response should fail");
+        let error =
+            fetch(2, &request, &uri, None, None, None).expect_err("404 response should fail");
 
         assert_eq!(error.stage, "fetch");
         assert!(!error.retryable);
         assert!(error.message.contains("404"));
+        assert!(!error.message.contains("user"));
+        assert!(!error.message.contains("password"));
         server.join();
     }
 
