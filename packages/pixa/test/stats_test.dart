@@ -1191,6 +1191,9 @@ void main() {
     expect(stats.processedDiskCorruptionRecoveries, 24);
     expect(stats.ownedBufferHandlesCreated, 25);
     expect(stats.progressEventsDrained, 32);
+    expect(stats.progressPreviewBytesRetained, 33);
+    expect(stats.progressPreviewPayloadsDropped, 34);
+    expect(stats.progressPreviewBytesDropped, 35);
   });
 
   test('runtime plugin registry stats decode binary payload', () {
@@ -1428,7 +1431,7 @@ Uint8List _binaryProgressPayload({int stageCode = 2, int flags = 0x07}) {
 Uint8List _binaryCacheStatsPayload() {
   final BytesBuilder builder = BytesBuilder(copy: false);
   builder.add(<int>[0x50, 0x58, 0x53, 0x31]);
-  for (int value = 1; value <= 32; value++) {
+  for (int value = 1; value <= 35; value++) {
     _addUint64(builder, value);
   }
   return builder.takeBytes();

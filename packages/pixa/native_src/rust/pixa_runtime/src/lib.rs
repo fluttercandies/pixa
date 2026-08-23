@@ -49,6 +49,7 @@ mod mjpeg_video_frame;
 mod webp_processor;
 
 const MAX_PROGRESS_EVENTS_PER_SESSION: usize = 1024;
+const MAX_PROGRESS_PREVIEW_BYTES_PER_SESSION: usize = 8 * 1024 * 1024;
 const PXM2_MAGIC: &[u8; 4] = b"PXM2";
 const PXM2_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 const PXM2_MAX_MODULES: usize = 1024;
@@ -67,6 +68,9 @@ static PROGRESS_SESSIONS_FREED: AtomicU64 = AtomicU64::new(0);
 static PROGRESS_EVENTS_EMITTED: AtomicU64 = AtomicU64::new(0);
 static PROGRESS_EVENTS_DROPPED: AtomicU64 = AtomicU64::new(0);
 static PROGRESS_EVENTS_DRAINED: AtomicU64 = AtomicU64::new(0);
+static PROGRESS_PREVIEW_BYTES_RETAINED: AtomicU64 = AtomicU64::new(0);
+static PROGRESS_PREVIEW_PAYLOADS_DROPPED: AtomicU64 = AtomicU64::new(0);
+static PROGRESS_PREVIEW_BYTES_DROPPED: AtomicU64 = AtomicU64::new(0);
 static GENERATED_PLUGIN_REGISTRATION: OnceLock<RuntimeResult<()>> = OnceLock::new();
 static QOI_DECODER_HOST_API: OnceLock<PixaPluginHostApiV1> = OnceLock::new();
 static QOI_DECODER_OUTPUT_MIME: &[u8] = b"image/png";
@@ -1570,6 +1574,8 @@ pub extern "C" fn pixa_progress_session_drain(session_id: u64, out_len: *mut usi
             .events
             .drain(..)
             .collect::<Vec<RuntimeProgressEvent>>();
+        release_retained_preview_bytes(session.retained_preview_bytes);
+        session.retained_preview_bytes = 0;
         PROGRESS_EVENTS_DRAINED.fetch_add(events.len() as u64, Ordering::Relaxed);
         let dropped_events = session.dropped_events;
         session.dropped_events = 0;
@@ -1680,7 +1686,23 @@ pub extern "C" fn pixa_progress_session_free(session_id: u64) -> i32 {
     let Ok(mut sessions) = progress_sessions().lock() else {
         return -1;
     };
-    if sessions.remove(&session_id).is_some() {
+    if let Some(session) = sessions.remove(&session_id) {
+        release_retained_preview_bytes(session.retained_preview_bytes);
+        let dropped_preview_payloads = session
+            .events
+            .iter()
+            .filter(|event| event.preview_bytes.is_some())
+            .count();
+        if dropped_preview_payloads > 0 {
+            PROGRESS_PREVIEW_PAYLOADS_DROPPED.fetch_add(
+                usize_as_u64_saturated(dropped_preview_payloads),
+                Ordering::Relaxed,
+            );
+            PROGRESS_PREVIEW_BYTES_DROPPED.fetch_add(
+                usize_as_u64_saturated(session.retained_preview_bytes),
+                Ordering::Relaxed,
+            );
+        }
         PROGRESS_SESSIONS_FREED.fetch_add(1, Ordering::Relaxed);
         0
     } else {
@@ -2124,7 +2146,7 @@ pub extern "C" fn pixa_cache_stats(out_len: *mut usize) -> *mut u8 {
 }
 
 fn encode_cache_stats(stats: RuntimeCacheStats) -> RuntimeResult<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(4 + 32 * 8);
+    let mut bytes = Vec::with_capacity(4 + 35 * 8);
     bytes.extend_from_slice(b"PXS1");
     push_usize_as_u64(&mut bytes, stats.memory_entries, "memory_entries")?;
     push_usize_as_u64(&mut bytes, stats.memory_bytes, "memory_bytes")?;
@@ -2178,6 +2200,18 @@ fn encode_cache_stats(stats: RuntimeCacheStats) -> RuntimeResult<Vec<u8>> {
     push_u64(&mut bytes, PROGRESS_EVENTS_EMITTED.load(Ordering::Relaxed));
     push_u64(&mut bytes, PROGRESS_EVENTS_DROPPED.load(Ordering::Relaxed));
     push_u64(&mut bytes, PROGRESS_EVENTS_DRAINED.load(Ordering::Relaxed));
+    push_u64(
+        &mut bytes,
+        PROGRESS_PREVIEW_BYTES_RETAINED.load(Ordering::Relaxed),
+    );
+    push_u64(
+        &mut bytes,
+        PROGRESS_PREVIEW_PAYLOADS_DROPPED.load(Ordering::Relaxed),
+    );
+    push_u64(
+        &mut bytes,
+        PROGRESS_PREVIEW_BYTES_DROPPED.load(Ordering::Relaxed),
+    );
     Ok(bytes)
 }
 
@@ -2531,6 +2565,7 @@ pub extern "C" fn pixa_capability_bits() -> u8 {
 struct ProgressSession {
     events: VecDeque<RuntimeProgressEvent>,
     dropped_events: u64,
+    retained_preview_bytes: usize,
 }
 
 struct ProgressSessionSink {
@@ -2547,7 +2582,7 @@ fn progress_sessions() -> &'static Mutex<BTreeMap<u64, ProgressSession>> {
     PROGRESS_SESSIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn push_progress_event(session_id: u64, event: RuntimeProgressEvent) {
+fn push_progress_event(session_id: u64, mut event: RuntimeProgressEvent) {
     PROGRESS_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
     let Ok(mut sessions) = progress_sessions().lock() else {
         return;
@@ -2556,11 +2591,71 @@ fn push_progress_event(session_id: u64, event: RuntimeProgressEvent) {
         return;
     };
     if session.events.len() >= MAX_PROGRESS_EVENTS_PER_SESSION {
-        session.events.pop_front();
+        if let Some(dropped) = session.events.pop_front() {
+            drop_retained_preview(session, dropped.preview_bytes.as_deref());
+        }
         session.dropped_events = session.dropped_events.saturating_add(1);
         PROGRESS_EVENTS_DROPPED.fetch_add(1, Ordering::Relaxed);
     }
+    let incoming_preview_bytes = event.preview_bytes.as_ref().map_or(0, Vec::len);
+    if incoming_preview_bytes > MAX_PROGRESS_PREVIEW_BYTES_PER_SESSION {
+        record_dropped_preview(incoming_preview_bytes);
+        event.preview_bytes = None;
+    } else {
+        while session
+            .retained_preview_bytes
+            .saturating_add(incoming_preview_bytes)
+            > MAX_PROGRESS_PREVIEW_BYTES_PER_SESSION
+        {
+            let Some(oldest_preview) = session
+                .events
+                .iter_mut()
+                .find(|queued| queued.preview_bytes.is_some())
+            else {
+                break;
+            };
+            let dropped_preview = oldest_preview
+                .preview_bytes
+                .take()
+                .expect("preview presence checked");
+            drop_retained_preview(session, Some(&dropped_preview));
+        }
+        if incoming_preview_bytes > 0 {
+            session.retained_preview_bytes = session
+                .retained_preview_bytes
+                .saturating_add(incoming_preview_bytes);
+            PROGRESS_PREVIEW_BYTES_RETAINED.fetch_add(
+                usize_as_u64_saturated(incoming_preview_bytes),
+                Ordering::Relaxed,
+            );
+        }
+    }
     session.events.push_back(event);
+}
+
+fn drop_retained_preview(session: &mut ProgressSession, preview: Option<&[u8]>) {
+    let Some(preview) = preview else {
+        return;
+    };
+    session.retained_preview_bytes = session.retained_preview_bytes.saturating_sub(preview.len());
+    release_retained_preview_bytes(preview.len());
+    record_dropped_preview(preview.len());
+}
+
+fn release_retained_preview_bytes(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    PROGRESS_PREVIEW_BYTES_RETAINED.fetch_sub(usize_as_u64_saturated(bytes), Ordering::Relaxed);
+}
+
+fn record_dropped_preview(bytes: usize) {
+    PROGRESS_PREVIEW_PAYLOADS_DROPPED.fetch_add(1, Ordering::Relaxed);
+    PROGRESS_PREVIEW_BYTES_DROPPED.fetch_add(usize_as_u64_saturated(bytes), Ordering::Relaxed);
+}
+
+fn usize_as_u64_saturated(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 fn reset_out(out_len: *mut usize, out_error_ptr: *mut *mut u8, out_error_len: *mut usize) {
@@ -2666,6 +2761,84 @@ unsafe fn bytes_from_ptr<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
 mod tests {
     use super::*;
     use pixa_core::{RuntimeProgressStage, PIXA_PLUGIN_ABI_VERSION, S3_FETCHER_MODULE_ID};
+    use std::sync::{Arc, Barrier};
+
+    static PROGRESS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_progress_preview_stats() {
+        PROGRESS_PREVIEW_BYTES_RETAINED.store(0, Ordering::Relaxed);
+        PROGRESS_PREVIEW_PAYLOADS_DROPPED.store(0, Ordering::Relaxed);
+        PROGRESS_PREVIEW_BYTES_DROPPED.store(0, Ordering::Relaxed);
+    }
+
+    fn assert_progress_preview_accounting(session_id: u64) -> usize {
+        let sessions = progress_sessions().lock().expect("progress sessions lock");
+        let session = sessions.get(&session_id).expect("progress session");
+        let queued_preview_bytes = session
+            .events
+            .iter()
+            .filter_map(|event| event.preview_bytes.as_ref())
+            .map(Vec::len)
+            .sum::<usize>();
+        assert_eq!(session.retained_preview_bytes, queued_preview_bytes);
+        assert!(queued_preview_bytes <= MAX_PROGRESS_PREVIEW_BYTES_PER_SESSION);
+        queued_preview_bytes
+    }
+
+    fn live_owned_buffer_handles() -> u64 {
+        OWNED_BUFFER_HANDLES_CREATED
+            .load(Ordering::Relaxed)
+            .saturating_sub(OWNED_BUFFER_HANDLES_FREED.load(Ordering::Relaxed))
+    }
+
+    fn free_progress_drain(ptr: *mut u8, len: usize) -> usize {
+        assert!(!ptr.is_null());
+        let bytes = unsafe { slice::from_raw_parts(ptr, len) };
+        assert_eq!(&bytes[0..4], b"PXP1");
+        let event_count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let mut cursor = 16;
+        let mut preview_handles = 0;
+        for _ in 0..event_count {
+            cursor += 1;
+            let name_len =
+                u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+            cursor += 4 + name_len;
+            let flags = bytes[cursor];
+            cursor += 1;
+            if flags & 0x01 != 0 {
+                cursor += 8;
+            }
+            if flags & 0x02 != 0 {
+                cursor += 8;
+            }
+            cursor += 8;
+            if flags & 0x04 != 0 {
+                let message_len =
+                    u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+                cursor += 4 + message_len;
+            }
+            if flags & 0x08 != 0 {
+                let handle_address =
+                    u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
+                cursor += 8;
+                let preview_len = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
+                cursor += 8;
+                let handle = usize::try_from(handle_address)
+                    .expect("preview handle address should fit usize")
+                    as *mut c_void;
+                assert!(!handle.is_null());
+                assert_eq!(
+                    pixa_owned_buffer_len(handle),
+                    usize::try_from(preview_len).expect("preview length should fit usize")
+                );
+                pixa_owned_buffer_free(handle);
+                preview_handles += 1;
+            }
+        }
+        assert_eq!(cursor, len);
+        pixa_buffer_free(ptr, len);
+        preview_handles
+    }
 
     #[test]
     fn exposes_plugin_host_abi_version() {
@@ -2763,6 +2936,9 @@ mod tests {
 
     #[test]
     fn progress_session_drains_events_and_reports_drops() {
+        let _guard = PROGRESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let session_id = pixa_progress_session_create();
         assert_ne!(session_id, 0);
         let sink = ProgressSessionSink { session_id };
@@ -2784,8 +2960,240 @@ mod tests {
             u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize,
             MAX_PROGRESS_EVENTS_PER_SESSION
         );
-        pixa_buffer_free(ptr, out_len);
+        assert_eq!(free_progress_drain(ptr, out_len), 0);
         assert_eq!(pixa_progress_session_free(session_id), 0);
+    }
+
+    #[test]
+    fn progress_session_bounds_retained_preview_bytes_without_dropping_events() {
+        let _guard = PROGRESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_progress_preview_stats();
+        const PREVIEW_BYTES: usize = 1024 * 1024;
+        const PREVIEW_COUNT: usize = 9;
+        let session_id = pixa_progress_session_create();
+        assert_ne!(session_id, 0);
+        let sink = ProgressSessionSink { session_id };
+
+        for index in 0..PREVIEW_COUNT {
+            sink.emit(
+                RuntimeProgressEvent::new(RuntimeProgressStage::Fetch, "fetch.progressive")
+                    .with_bytes(index, Some(PREVIEW_COUNT))
+                    .with_preview_bytes(vec![index as u8; PREVIEW_BYTES]),
+            );
+        }
+
+        {
+            let sessions = progress_sessions().lock().expect("progress sessions lock");
+            let session = sessions.get(&session_id).expect("progress session");
+            assert_eq!(session.events.len(), PREVIEW_COUNT);
+            assert!(session.events.front().unwrap().preview_bytes.is_none());
+            assert_eq!(
+                session
+                    .events
+                    .back()
+                    .unwrap()
+                    .preview_bytes
+                    .as_deref()
+                    .unwrap()
+                    .first(),
+                Some(&((PREVIEW_COUNT - 1) as u8))
+            );
+            assert_eq!(
+                session
+                    .events
+                    .iter()
+                    .filter(|event| event.preview_bytes.is_some())
+                    .count(),
+                MAX_PROGRESS_PREVIEW_BYTES_PER_SESSION / PREVIEW_BYTES
+            );
+        }
+        assert_eq!(
+            assert_progress_preview_accounting(session_id),
+            MAX_PROGRESS_PREVIEW_BYTES_PER_SESSION
+        );
+        assert_eq!(
+            PROGRESS_PREVIEW_BYTES_RETAINED.load(Ordering::Relaxed),
+            MAX_PROGRESS_PREVIEW_BYTES_PER_SESSION as u64
+        );
+        assert_eq!(PROGRESS_PREVIEW_PAYLOADS_DROPPED.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            PROGRESS_PREVIEW_BYTES_DROPPED.load(Ordering::Relaxed),
+            PREVIEW_BYTES as u64
+        );
+
+        assert_eq!(pixa_progress_session_free(session_id), 0);
+        assert_eq!(PROGRESS_PREVIEW_BYTES_RETAINED.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn progress_session_releases_preview_accounting_on_count_eviction() {
+        let _guard = PROGRESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_progress_preview_stats();
+        const PREVIEW_BYTES: usize = 128;
+        let session_id = pixa_progress_session_create();
+        assert_ne!(session_id, 0);
+        let sink = ProgressSessionSink { session_id };
+        sink.emit(
+            RuntimeProgressEvent::new(RuntimeProgressStage::Fetch, "fetch.preview")
+                .with_preview_bytes(vec![7; PREVIEW_BYTES]),
+        );
+        for index in 1..=MAX_PROGRESS_EVENTS_PER_SESSION {
+            sink.emit(
+                RuntimeProgressEvent::new(RuntimeProgressStage::Fetch, "fetch.progress")
+                    .with_bytes(index, Some(MAX_PROGRESS_EVENTS_PER_SESSION)),
+            );
+        }
+
+        let sessions = progress_sessions().lock().expect("progress sessions lock");
+        let session = sessions.get(&session_id).expect("progress session");
+        assert_eq!(session.events.len(), MAX_PROGRESS_EVENTS_PER_SESSION);
+        assert_eq!(session.retained_preview_bytes, 0);
+        drop(sessions);
+        assert_eq!(PROGRESS_PREVIEW_BYTES_RETAINED.load(Ordering::Relaxed), 0);
+        assert_eq!(PROGRESS_PREVIEW_PAYLOADS_DROPPED.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            PROGRESS_PREVIEW_BYTES_DROPPED.load(Ordering::Relaxed),
+            PREVIEW_BYTES as u64
+        );
+        assert_eq!(pixa_progress_session_free(session_id), 0);
+    }
+
+    #[test]
+    fn progress_session_drain_and_free_release_retained_preview_bytes() {
+        let _guard = PROGRESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_progress_preview_stats();
+        let owned_handles_before = live_owned_buffer_handles();
+        let drained_session_id = pixa_progress_session_create();
+        assert_ne!(drained_session_id, 0);
+        let drained_sink = ProgressSessionSink {
+            session_id: drained_session_id,
+        };
+        drained_sink.emit(
+            RuntimeProgressEvent::new(RuntimeProgressStage::Fetch, "fetch.preview")
+                .with_preview_bytes(vec![1; 64]),
+        );
+        drained_sink.emit(
+            RuntimeProgressEvent::new(RuntimeProgressStage::Fetch, "fetch.preview")
+                .with_preview_bytes(vec![2; 32]),
+        );
+        assert_eq!(assert_progress_preview_accounting(drained_session_id), 96);
+
+        let mut out_len = 0_usize;
+        let ptr = pixa_progress_session_drain(drained_session_id, &mut out_len);
+        assert_eq!(free_progress_drain(ptr, out_len), 2);
+        assert_eq!(assert_progress_preview_accounting(drained_session_id), 0);
+        assert_eq!(PROGRESS_PREVIEW_BYTES_RETAINED.load(Ordering::Relaxed), 0);
+        assert_eq!(PROGRESS_PREVIEW_PAYLOADS_DROPPED.load(Ordering::Relaxed), 0);
+        assert_eq!(pixa_progress_session_free(drained_session_id), 0);
+
+        let freed_session_id = pixa_progress_session_create();
+        assert_ne!(freed_session_id, 0);
+        ProgressSessionSink {
+            session_id: freed_session_id,
+        }
+        .emit(
+            RuntimeProgressEvent::new(RuntimeProgressStage::Fetch, "fetch.preview")
+                .with_preview_bytes(vec![3; 48]),
+        );
+        assert_eq!(assert_progress_preview_accounting(freed_session_id), 48);
+        assert_eq!(pixa_progress_session_free(freed_session_id), 0);
+        assert_eq!(PROGRESS_PREVIEW_BYTES_RETAINED.load(Ordering::Relaxed), 0);
+        assert_eq!(PROGRESS_PREVIEW_PAYLOADS_DROPPED.load(Ordering::Relaxed), 1);
+        assert_eq!(PROGRESS_PREVIEW_BYTES_DROPPED.load(Ordering::Relaxed), 48);
+        assert_eq!(live_owned_buffer_handles(), owned_handles_before);
+    }
+
+    #[test]
+    fn progress_session_strips_oversized_preview_without_dropping_terminal_event() {
+        let _guard = PROGRESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_progress_preview_stats();
+        let session_id = pixa_progress_session_create();
+        assert_ne!(session_id, 0);
+        ProgressSessionSink { session_id }.emit(
+            RuntimeProgressEvent::new(RuntimeProgressStage::Complete, "complete")
+                .with_bytes(17, Some(17))
+                .with_preview_bytes(vec![9; MAX_PROGRESS_PREVIEW_BYTES_PER_SESSION + 1]),
+        );
+
+        let sessions = progress_sessions().lock().expect("progress sessions lock");
+        let session = sessions.get(&session_id).expect("progress session");
+        assert_eq!(session.events.len(), 1);
+        let event = session.events.front().unwrap();
+        assert_eq!(event.stage, RuntimeProgressStage::Complete);
+        assert_eq!(event.name, "complete");
+        assert_eq!(event.received_bytes, Some(17));
+        assert_eq!(event.expected_bytes, Some(17));
+        assert!(event.preview_bytes.is_none());
+        assert_eq!(session.retained_preview_bytes, 0);
+        drop(sessions);
+        assert_eq!(PROGRESS_PREVIEW_BYTES_RETAINED.load(Ordering::Relaxed), 0);
+        assert_eq!(PROGRESS_PREVIEW_PAYLOADS_DROPPED.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            PROGRESS_PREVIEW_BYTES_DROPPED.load(Ordering::Relaxed),
+            (MAX_PROGRESS_PREVIEW_BYTES_PER_SESSION + 1) as u64
+        );
+        assert_eq!(pixa_progress_session_free(session_id), 0);
+    }
+
+    #[test]
+    fn progress_session_push_drain_and_free_are_accounting_safe_when_racing() {
+        let _guard = PROGRESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_progress_preview_stats();
+        let owned_handles_before = live_owned_buffer_handles();
+        let session_id = pixa_progress_session_create();
+        assert_ne!(session_id, 0);
+        let barrier = Arc::new(Barrier::new(3));
+        let push_barrier = Arc::clone(&barrier);
+        let push_thread = std::thread::spawn(move || {
+            let sink = ProgressSessionSink { session_id };
+            push_barrier.wait();
+            for index in 0..2048 {
+                sink.emit(
+                    RuntimeProgressEvent::new(RuntimeProgressStage::Fetch, "fetch.preview")
+                        .with_bytes(index, Some(2048))
+                        .with_preview_bytes(vec![index as u8; 4096]),
+                );
+                if index % 32 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let lifecycle_barrier = Arc::clone(&barrier);
+        let lifecycle_thread = std::thread::spawn(move || {
+            lifecycle_barrier.wait();
+            for _ in 0..64 {
+                let mut out_len = 0_usize;
+                let ptr = pixa_progress_session_drain(session_id, &mut out_len);
+                if !ptr.is_null() {
+                    free_progress_drain(ptr, out_len);
+                }
+                std::thread::yield_now();
+            }
+            pixa_progress_session_free(session_id)
+        });
+        barrier.wait();
+        push_thread.join().expect("progress push thread");
+        assert_eq!(
+            lifecycle_thread.join().expect("progress lifecycle thread"),
+            0
+        );
+
+        assert_eq!(PROGRESS_PREVIEW_BYTES_RETAINED.load(Ordering::Relaxed), 0);
+        assert!(!progress_sessions()
+            .lock()
+            .expect("progress sessions lock")
+            .contains_key(&session_id));
+        assert_eq!(live_owned_buffer_handles(), owned_handles_before);
     }
 
     #[test]
@@ -3013,7 +3421,7 @@ mod tests {
         assert!(!ptr.is_null());
         let bytes = unsafe { slice::from_raw_parts(ptr, out_len) };
         assert_eq!(&bytes[0..4], b"PXS1");
-        assert_eq!(out_len, 4 + 32 * 8);
+        assert_eq!(out_len, 4 + 35 * 8);
         pixa_buffer_free(ptr, out_len);
     }
 

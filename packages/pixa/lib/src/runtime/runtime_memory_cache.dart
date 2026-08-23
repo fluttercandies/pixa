@@ -178,6 +178,9 @@ PixaCacheStats decodeRuntimeCacheStatsForTest(Uint8List bytes) {
       progressEventsEmitted: reader.readUint64(),
       progressEventsDropped: reader.readUint64(),
       progressEventsDrained: reader.readUint64(),
+      progressPreviewBytesRetained: reader.readUint64(),
+      progressPreviewPayloadsDropped: reader.readUint64(),
+      progressPreviewBytesDropped: reader.readUint64(),
     );
     if (!reader.isComplete) {
       throw const FormatException('Trailing runtime cache stats bytes.');

@@ -34,6 +34,9 @@ final class PixaCacheStats {
     this.progressEventsEmitted = 0,
     this.progressEventsDropped = 0,
     this.progressEventsDrained = 0,
+    this.progressPreviewBytesRetained = 0,
+    this.progressPreviewPayloadsDropped = 0,
+    this.progressPreviewBytesDropped = 0,
   });
 
   /// Total entries retained by the shared encoded and processed memory LRU.
@@ -131,6 +134,18 @@ final class PixaCacheStats {
 
   /// runtime progress events drained by Dart.
   final int progressEventsDrained;
+
+  /// Progressive preview bytes currently retained by runtime sessions.
+  final int progressPreviewBytesRetained;
+
+  /// Progressive preview payloads discarded before delivery to Dart.
+  ///
+  /// This includes byte-budget trimming, event-count eviction, and undrained
+  /// payloads released with their progress session.
+  final int progressPreviewPayloadsDropped;
+
+  /// Progressive preview bytes discarded before delivery to Dart.
+  final int progressPreviewBytesDropped;
 
   /// Hit rate across memory and disk cache lookups.
   double get hitRate {

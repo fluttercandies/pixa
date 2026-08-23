@@ -149,6 +149,12 @@ final class PixaDebugSnapshot {
               'progressEventsEmitted': cacheStats!.progressEventsEmitted,
               'progressEventsDropped': cacheStats!.progressEventsDropped,
               'progressEventsDrained': cacheStats!.progressEventsDrained,
+              'progressPreviewBytesRetained':
+                  cacheStats!.progressPreviewBytesRetained,
+              'progressPreviewPayloadsDropped':
+                  cacheStats!.progressPreviewPayloadsDropped,
+              'progressPreviewBytesDropped':
+                  cacheStats!.progressPreviewBytesDropped,
             },
       'decodedCacheStats': <String, Object?>{
         'currentSize': decodedCacheStats.currentSize,
