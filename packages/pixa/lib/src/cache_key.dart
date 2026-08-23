@@ -6,10 +6,14 @@ import 'package:flutter/foundation.dart';
 
 import 'runtime/runtime_bridge.dart';
 
-/// Canonical request material shared by fast identity checks and cache hashing.
+/// Internal canonical request material shared by identity checks and hashing.
+///
+/// The top-level parts are copied. Nested values must already be recursively
+/// immutable, deterministic cache-key data owned by Pixa request snapshots.
+@internal
 @immutable
 final class PixaCacheKeyMaterial {
-  /// Snapshots the ordered top-level cache-key parts.
+  /// Copies trusted immutable cache-key parts into a fixed ordered list.
   factory PixaCacheKeyMaterial.fromParts(Iterable<Object?> parts) {
     return PixaCacheKeyMaterial._(List<Object?>.unmodifiable(parts));
   }
@@ -105,7 +109,9 @@ bool _canonicalValuesEqual(Object? first, Object? second) {
         _doubleBits(first) == _doubleBits(second);
   }
   if (first is String || second is String) {
-    return first is String && second is String && first == second;
+    return first is String &&
+        second is String &&
+        _canonicalStringsEqual(first, second);
   }
   if (first is Uint8List || second is Uint8List) {
     return first is Uint8List &&
@@ -127,21 +133,58 @@ bool _canonicalValuesEqual(Object? first, Object? second) {
     if (first is! Map || second is! Map || first.length != second.length) {
       return false;
     }
-    final List<MapEntry<dynamic, dynamic>> remaining = second.entries.toList();
-    for (final MapEntry<dynamic, dynamic> firstEntry in first.entries) {
-      final int match = remaining.indexWhere(
-        (MapEntry<dynamic, dynamic> secondEntry) =>
-            _canonicalValuesEqual(firstEntry.key, secondEntry.key) &&
-            _canonicalValuesEqual(firstEntry.value, secondEntry.value),
-      );
-      if (match < 0) {
-        return false;
+    return _canonicalMapsEqual(first, second);
+  }
+  return false;
+}
+
+bool _canonicalMapsEqual(
+  Map<dynamic, dynamic> first,
+  Map<dynamic, dynamic> second,
+) {
+  if (_hasOnlyStringKeys(first) && _hasOnlyStringKeys(second)) {
+    for (final MapEntry<dynamic, dynamic> entry in first.entries) {
+      final String key = entry.key as String;
+      if (!second.containsKey(key) ||
+          !_canonicalValuesEqual(entry.value, second[key])) {
+        return _canonicalEncodedMapsEqual(first, second);
       }
-      remaining.removeAt(match);
     }
     return true;
   }
-  return false;
+
+  return _canonicalEncodedMapsEqual(first, second);
+}
+
+bool _canonicalEncodedMapsEqual(
+  Map<dynamic, dynamic> first,
+  Map<dynamic, dynamic> second,
+) {
+  final Uint8List firstEncoded = _CanonicalCacheKeyEncoder._encodeValue(
+    first,
+    'firstMap',
+    HashSet<Object>.identity(),
+  );
+  final Uint8List secondEncoded = _CanonicalCacheKeyEncoder._encodeValue(
+    second,
+    'secondMap',
+    HashSet<Object>.identity(),
+  );
+  return _byteListsEqual(firstEncoded, secondEncoded);
+}
+
+bool _canonicalStringsEqual(String first, String second) {
+  return first == second ||
+      _byteListsEqual(utf8.encode(first), utf8.encode(second));
+}
+
+bool _hasOnlyStringKeys(Map<dynamic, dynamic> value) {
+  for (final Object? key in value.keys) {
+    if (key is! String) {
+      return false;
+    }
+  }
+  return true;
 }
 
 int _doubleBits(double value) {
@@ -150,7 +193,7 @@ int _doubleBits(double value) {
   )..setFloat64(0, value, Endian.big)).getUint64(0, Endian.big);
 }
 
-bool _byteListsEqual(Uint8List first, Uint8List second) {
+bool _byteListsEqual(List<int> first, List<int> second) {
   if (first.length != second.length) {
     return false;
   }

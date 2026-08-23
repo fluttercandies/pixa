@@ -91,6 +91,9 @@ const Map<String, List<String>> _requiredCoverage = <String, List<String>>{
   'prefetch recent eviction': <String>['scroll_prefetch_recent_eviction'],
   'image completion pacing': <String>['image_completion_frame_gate_burst'],
   'request key hot path': <String>['request_cache_key_memoized_hot_path'],
+  'large decoder options identity': <String>[
+    'large_decoder_options_semantic_identity',
+  ],
   'format route hot path': <String>['format_route_capability_lookup'],
   'runtime-only route plan hot path': <String>[
     'runtime_only_route_plan_hot_path',
@@ -127,6 +130,8 @@ const Map<String, String> _smokeEnvironment = <String, String>{
   'PIXA_BENCH_PREFETCH_VISIBLE': '120',
   'PIXA_BENCH_PREFETCH_ITEMS': '2000',
   'PIXA_BENCH_REQUEST_KEY_ITERS': '50000',
+  'PIXA_BENCH_LARGE_OPTIONS_IDENTITY_ITERS': '5',
+  'PIXA_BENCH_LARGE_OPTIONS_IDENTITY_ENTRIES': '128',
   'PIXA_BENCH_COMPLETION_BURST_IMAGES': '8',
   'PIXA_BENCH_COMPLETION_FRAME_BUDGET': '2',
   'PIXA_BENCH_DECODE_ITERS': '20',

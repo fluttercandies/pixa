@@ -78,6 +78,96 @@ void main() {
     }
   });
 
+  test('request equality ignores large string-key map insertion order', () {
+    const int entries = 1024;
+    final Map<String, Object?> ascending = <String, Object?>{
+      for (var index = 0; index < entries; index += 1)
+        'option-${index.toString().padLeft(4, '0')}': index,
+    };
+    final Map<String, Object?> descending = <String, Object?>{
+      for (var index = entries - 1; index >= 0; index -= 1)
+        'option-${index.toString().padLeft(4, '0')}': index,
+    };
+    final PixaRequest first = PixaRequest.network(
+      'https://images.test/large-map.png',
+      decoderOptions: ascending,
+    );
+    final PixaRequest second = PixaRequest.network(
+      'https://images.test/large-map.png',
+      decoderOptions: descending,
+    );
+
+    expect(first, second);
+    expect(first.cacheKey, second.cacheKey);
+  });
+
+  test('request equality preserves duplicate canonical dynamic map keys', () {
+    Map<Object?, Object?> options({required bool reversed}) {
+      final List<MapEntry<Object?, Object?>> entries =
+          <MapEntry<Object?, Object?>>[
+            MapEntry<Object?, Object?>(Uint8List.fromList(<int>[1]), 'first'),
+            MapEntry<Object?, Object?>(Uint8List.fromList(<int>[1]), 'second'),
+            MapEntry<Object?, Object?>(<Object?>[1, 'key'], 'third'),
+            MapEntry<Object?, Object?>(<Object?>[1, 'key'], 'fourth'),
+          ];
+      return Map<Object?, Object?>.fromEntries(
+        reversed ? entries.reversed : entries,
+      );
+    }
+
+    final PixaRequest first = PixaRequest.network(
+      'https://images.test/dynamic-map.png',
+      decoderOptions: <String, Object?>{'nested': options(reversed: false)},
+    );
+    final PixaRequest reordered = PixaRequest.network(
+      'https://images.test/dynamic-map.png',
+      decoderOptions: <String, Object?>{'nested': options(reversed: true)},
+    );
+    final PixaRequest changed = PixaRequest.network(
+      'https://images.test/dynamic-map.png',
+      decoderOptions: <String, Object?>{
+        'nested': <Object?, Object?>{
+          Uint8List.fromList(<int>[1]): 'first',
+          Uint8List.fromList(<int>[1]): 'changed',
+          <Object?>[1, 'key']: 'third',
+          <Object?>[1, 'key']: 'fourth',
+        },
+      },
+    );
+
+    expect(first, reordered);
+    expect(first.cacheKey, reordered.cacheKey);
+    expect(first, isNot(changed));
+    expect(first.cacheKey, isNot(changed.cacheKey));
+  });
+
+  test('request equality follows canonical malformed UTF-16 encoding', () {
+    PixaRequest valueRequest(String value) => PixaRequest.network(
+      'https://images.test/malformed-string.png',
+      decoderOptions: <String, Object?>{'value': value},
+    );
+
+    final PixaRequest firstValue = valueRequest('\uD800');
+    final PixaRequest secondValue = valueRequest('\uD801');
+    expect(firstValue.cacheKey, secondValue.cacheKey);
+    expect(firstValue, secondValue);
+
+    final PixaRequest firstKey = PixaRequest.network(
+      'https://images.test/malformed-key.png',
+      decoderOptions: <String, Object?>{
+        'nested': <String, Object?>{'\uD800': 1},
+      },
+    );
+    final PixaRequest secondKey = PixaRequest.network(
+      'https://images.test/malformed-key.png',
+      decoderOptions: <String, Object?>{
+        'nested': <String, Object?>{'\uD801': 1},
+      },
+    );
+    expect(firstKey.cacheKey, secondKey.cacheKey);
+    expect(firstKey, secondKey);
+  });
+
   test('cache key snapshots ordered non-List iterables', () {
     Iterable<Object?> parts() sync* {
       yield 'network';

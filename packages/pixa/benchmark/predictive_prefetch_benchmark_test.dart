@@ -353,6 +353,57 @@ void main() {
     expect(copyWithAvgNs, lessThan(maxCopyWithAvgNs));
   });
 
+  test('large decoder options semantic identity benchmark', () {
+    final int iterations = _envInt(
+      'PIXA_BENCH_LARGE_OPTIONS_IDENTITY_ITERS',
+      40,
+    );
+    final int entries = _envInt(
+      'PIXA_BENCH_LARGE_OPTIONS_IDENTITY_ENTRIES',
+      1024,
+    );
+    final int maxAvgNs = _envInt(
+      'PIXA_BENCH_LARGE_OPTIONS_IDENTITY_MAX_AVG_NS',
+      1000000,
+    );
+    final Map<String, Object?> ascending = <String, Object?>{
+      for (var index = 0; index < entries; index += 1)
+        'option-${index.toString().padLeft(6, '0')}': index,
+    };
+    final Map<String, Object?> descending = <String, Object?>{
+      for (var index = entries - 1; index >= 0; index -= 1)
+        'option-${index.toString().padLeft(6, '0')}': index,
+    };
+    final PixaRequest first = PixaRequest.network(
+      'https://images.example.test/gallery/large-options.jpg',
+      decoderOptions: ascending,
+    );
+    final PixaRequest second = PixaRequest.network(
+      'https://images.example.test/gallery/large-options.jpg',
+      decoderOptions: descending,
+    );
+
+    expect(first, second);
+    final Stopwatch stopwatch = Stopwatch()..start();
+    var matches = 0;
+    for (var iteration = 0; iteration < iterations; iteration += 1) {
+      if (first == second) {
+        matches += 1;
+      }
+    }
+    stopwatch.stop();
+
+    final int totalMicros = stopwatch.elapsedMicroseconds;
+    final double avgNs = totalMicros * 1000 / iterations;
+    // ignore: avoid_print
+    print(
+      'large_decoder_options_semantic_identity,$iterations,$totalMicros,'
+      '${avgNs.toStringAsFixed(1)},$entries,$matches',
+    );
+    expect(matches, iterations);
+    expect(avgNs, lessThan(maxAvgNs));
+  });
+
   test('format route capability lookup hot path benchmark', () {
     final int iterations = _envInt('PIXA_BENCH_FORMAT_ROUTE_ITERS', 60000);
     final int maxAvgNs = _envInt('PIXA_BENCH_FORMAT_ROUTE_MAX_AVG_NS', 900);

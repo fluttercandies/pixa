@@ -11,6 +11,7 @@ Future<void> main() async {
     'scroll_prefetch_recent_eviction',
     'image_completion_frame_gate_burst',
     'request_cache_key_memoized_hot_path',
+    'large_decoder_options_semantic_identity',
     'format_route_capability_lookup',
     'runtime_only_route_plan_hot_path',
   ]) {
