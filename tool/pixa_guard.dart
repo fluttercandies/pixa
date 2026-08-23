@@ -1311,28 +1311,28 @@ List<String> pixaReadmeDependencyInstallFailures(Map<String, String> readmes) {
   const Map<String, List<String>> requiredInstallTokens =
       <String, List<String>>{
         'README.md': <String>[
-          'pixa: ^1.0.0',
+          'pixa: ^1.0.1',
           'Flutter 3.38.1',
           'flutter pub get',
           'Future<void> main() async',
           'await Pixa.configure',
         ],
         'README_ZH.md': <String>[
-          'pixa: ^1.0.0',
+          'pixa: ^1.0.1',
           'Flutter 3.38.1',
           'flutter pub get',
           'Future<void> main() async',
           'await Pixa.configure',
         ],
         'packages/pixa/README.md': <String>[
-          'pixa: ^1.0.0',
+          'pixa: ^1.0.1',
           'Flutter 3.38.1',
           'flutter pub get',
           'Future<void> main() async',
           'await Pixa.configure',
         ],
         'packages/pixa/README_ZH.md': <String>[
-          'pixa: ^1.0.0',
+          'pixa: ^1.0.1',
           'Flutter 3.38.1',
           'flutter pub get',
           'Future<void> main() async',
@@ -2505,6 +2505,17 @@ List<String> pixaDartDependencyCurrencyFailures(Map<String, Object?> outdated) {
     final String name = rawPackage['package']?.toString() ?? 'unknown';
     final Object? rawCurrent = rawPackage['current'];
     final Object? rawUpgradable = rawPackage['upgradable'];
+    final Object? rawResolvable = rawPackage['resolvable'];
+    final Object? resolvableVersion = rawResolvable is Map<String, Object?>
+        ? rawResolvable['version']
+        : null;
+    if (rawPackage['kind'] == 'transitive' &&
+        rawCurrent == null &&
+        rawUpgradable == null &&
+        resolvableVersion is String &&
+        resolvableVersion.isNotEmpty) {
+      continue;
+    }
     if (rawCurrent is! Map<String, Object?> ||
         rawUpgradable is! Map<String, Object?>) {
       failures.add('dart dependency currency: $name has incomplete versions');

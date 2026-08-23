@@ -44,10 +44,42 @@ void _detectsDartCompatibleUpdates() {
           'current': <String, Object?>{'version': '8.2.0'},
           'upgradable': <String, Object?>{'version': '8.2.0'},
         },
+        <String, Object?>{
+          'package': 'future_transitive',
+          'kind': 'transitive',
+          'current': null,
+          'upgradable': null,
+          'resolvable': <String, Object?>{'version': '1.0.0'},
+        },
       ],
     },
   );
   _expect(current.isEmpty, 'current Dart dependencies should pass');
+
+  final List<String> malformed = pixaDartDependencyCurrencyFailures(
+    <String, Object?>{
+      'packages': <Object?>[
+        <String, Object?>{
+          'package': 'missing_direct_versions',
+          'kind': 'direct',
+          'current': null,
+          'upgradable': null,
+          'resolvable': <String, Object?>{'version': '1.0.0'},
+        },
+        <String, Object?>{
+          'package': 'missing_transitive_resolvable',
+          'kind': 'transitive',
+          'current': null,
+          'upgradable': null,
+          'resolvable': null,
+        },
+      ],
+    },
+  );
+  _expect(
+    malformed.length == 2,
+    'only future transitive dependencies with resolvable versions may omit current versions',
+  );
 }
 
 void _detectsCargoCompatibleUpdates() {
@@ -68,7 +100,7 @@ void _detectsCargoCompatibleUpdates() {
 void _enforcesDependencyOnlyReadmeInstall() {
   const String coreInstall = '''
 dependencies:
-  pixa: ^1.0.0
+  pixa: ^1.0.1
 Flutter 3.38.1
 flutter pub get
 Future<void> main() async {

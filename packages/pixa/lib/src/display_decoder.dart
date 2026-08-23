@@ -606,9 +606,14 @@ final class _RuntimeDisplayDecoderBackend implements _DisplayDecoderBackend {
         rowBytes: rgba.rowBytes,
         pixelFormat: ui.PixelFormat.rgba8888,
       );
+      final ui.TargetImageSize target = _resolveDecodeTarget(
+        request: request,
+        intrinsicWidth: rgba.width,
+        intrinsicHeight: rgba.height,
+      );
       final ui.Codec codec = await descriptor.instantiateCodec(
-        targetWidth: request.targetSize?.width,
-        targetHeight: request.targetSize?.height,
+        targetWidth: target.width,
+        targetHeight: target.height,
       );
       final _RetainedRuntimeCodec retained = _RetainedRuntimeCodec(
         codec: codec,
@@ -801,17 +806,19 @@ final class _EngineDisplayDecoderBackend implements _DisplayDecoderBackend {
       return engineDecode(
         buffer,
         getTargetSize: (int intrinsicWidth, int intrinsicHeight) {
+          final ui.TargetImageSize target = _resolveDecodeTarget(
+            request: request,
+            intrinsicWidth: intrinsicWidth,
+            intrinsicHeight: intrinsicHeight,
+          );
           _validateDecodedPixels(
             requestId: load.requestId,
             intrinsicWidth: intrinsicWidth,
             intrinsicHeight: intrinsicHeight,
-            target: request.targetSize,
+            target: target,
             maxDecodedPixels: request.limits.maxDecodedPixels,
           );
-          return ui.TargetImageSize(
-            width: request.targetSize?.width,
-            height: request.targetSize?.height,
-          );
+          return target;
         },
       );
     } finally {
@@ -1183,7 +1190,7 @@ void _validateDecodedPixels({
   required int requestId,
   required int intrinsicWidth,
   required int intrinsicHeight,
-  required PixaTargetSize? target,
+  required ui.TargetImageSize target,
   required int maxDecodedPixels,
 }) {
   if (intrinsicWidth <= 0 || intrinsicHeight <= 0) {
@@ -1197,19 +1204,19 @@ void _validateDecodedPixels({
 
   final int outputWidth;
   final int outputHeight;
-  if (target?.width != null && target?.height != null) {
-    outputWidth = target!.width!;
+  if (target.width != null && target.height != null) {
+    outputWidth = target.width!;
     outputHeight = target.height!;
-  } else if (target?.width != null) {
-    outputWidth = target!.width!;
+  } else if (target.width != null) {
+    outputWidth = target.width!;
     outputHeight = _clampDimension(
-      (intrinsicHeight * (outputWidth / intrinsicWidth)).ceil(),
+      outputWidth ~/ (intrinsicWidth / intrinsicHeight),
       intrinsicHeight,
     );
-  } else if (target?.height != null) {
-    outputHeight = target!.height!;
+  } else if (target.height != null) {
+    outputHeight = target.height!;
     outputWidth = _clampDimension(
-      (intrinsicWidth * (outputHeight / intrinsicHeight)).ceil(),
+      (outputHeight * (intrinsicWidth / intrinsicHeight)).round(),
       intrinsicWidth,
     );
   } else {
@@ -1227,6 +1234,78 @@ void _validateDecodedPixels({
       retryability: PixaRetryability.notRetryable,
     );
   }
+}
+
+ui.TargetImageSize _resolveDecodeTarget({
+  required PixaRequest request,
+  required int intrinsicWidth,
+  required int intrinsicHeight,
+}) {
+  if (intrinsicWidth <= 0 || intrinsicHeight <= 0) {
+    return const ui.TargetImageSize();
+  }
+  final PixaTargetSize? requested = request.targetSize;
+  final int? requestedWidth = requested?.width;
+  final int? requestedHeight = requested?.height;
+  if (requestedWidth == null && requestedHeight == null) {
+    return const ui.TargetImageSize();
+  }
+  final BoxFit fit = request.fit ?? BoxFit.scaleDown;
+  if (fit == BoxFit.none) {
+    return const ui.TargetImageSize();
+  }
+  if (requestedWidth == null) {
+    return _heightOnlyTarget(requestedHeight!, intrinsicHeight);
+  }
+  if (requestedHeight == null) {
+    return _widthOnlyTarget(requestedWidth, intrinsicWidth);
+  }
+
+  switch (fit) {
+    case BoxFit.fill:
+      final int width = requestedWidth.clamp(1, intrinsicWidth).toInt();
+      final int height = requestedHeight.clamp(1, intrinsicHeight).toInt();
+      if (width == intrinsicWidth && height == intrinsicHeight) {
+        return const ui.TargetImageSize();
+      }
+      return ui.TargetImageSize(width: width, height: height);
+    case BoxFit.contain:
+    case BoxFit.scaleDown:
+      final double widthScale = requestedWidth / intrinsicWidth;
+      final double heightScale = requestedHeight / intrinsicHeight;
+      if (widthScale >= 1 && heightScale >= 1) {
+        return const ui.TargetImageSize();
+      }
+      return widthScale <= heightScale
+          ? _widthOnlyTarget(requestedWidth, intrinsicWidth)
+          : _heightOnlyTarget(requestedHeight, intrinsicHeight);
+    case BoxFit.cover:
+      final double widthScale = requestedWidth / intrinsicWidth;
+      final double heightScale = requestedHeight / intrinsicHeight;
+      return widthScale >= heightScale
+          ? _widthOnlyTarget(requestedWidth, intrinsicWidth)
+          : _heightOnlyTarget(requestedHeight, intrinsicHeight);
+    case BoxFit.fitWidth:
+      return _widthOnlyTarget(requestedWidth, intrinsicWidth);
+    case BoxFit.fitHeight:
+      return _heightOnlyTarget(requestedHeight, intrinsicHeight);
+    case BoxFit.none:
+      return const ui.TargetImageSize();
+  }
+}
+
+ui.TargetImageSize _widthOnlyTarget(int width, int intrinsicWidth) {
+  if (width >= intrinsicWidth) {
+    return const ui.TargetImageSize();
+  }
+  return ui.TargetImageSize(width: width);
+}
+
+ui.TargetImageSize _heightOnlyTarget(int height, int intrinsicHeight) {
+  if (height >= intrinsicHeight) {
+    return const ui.TargetImageSize();
+  }
+  return ui.TargetImageSize(height: height);
 }
 
 int _clampDimension(int value, int max) => value.clamp(1, max).toInt();

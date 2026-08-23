@@ -9,6 +9,7 @@ import '../provider.dart';
 import '../progress.dart';
 import '../request.dart';
 import '../source.dart';
+import 'pixa_scroll_coordinator.dart';
 
 /// Builds an error UI with a retry callback.
 typedef PixaErrorBuilder =
@@ -769,13 +770,18 @@ final class _PixaImageState extends State<PixaImage> {
   late int _lastObservedGeneration;
   late bool _lastObservedVisibility;
   ScrollPosition? _scrollPosition;
+  PixaScrollDeferRegistration? _scrollDeferRegistration;
   PixaLoadState? _pendingControllerState;
   PixaController? _pendingControllerTarget;
   bool _ownsController = false;
   bool _pressed = false;
   bool _visibilityUpdateScheduled = false;
   bool _controllerStateUpdateScheduled = false;
+  bool _deferUnresolvedWork = false;
+  bool _hasPrimaryFrame = false;
   PixaProvider? _cachedProvider;
+  PixaProvider? _failedProvider;
+  PixaRequest? _cachedProviderSourceRequest;
   PixaRequest? _cachedProviderRequest;
   PixaAnimationController? _cachedAnimationController;
   PixaAnimationOptions? _cachedAnimationOptions;
@@ -792,6 +798,7 @@ final class _PixaImageState extends State<PixaImage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _syncVisibilityTracking();
+    _syncScrollDeferral();
   }
 
   @override
@@ -804,11 +811,16 @@ final class _PixaImageState extends State<PixaImage> {
       _attachController(widget.controller);
     }
     _syncVisibilityTracking();
+    _syncScrollDeferral();
   }
 
   @override
   void dispose() {
+    _unbindScrollDeferral();
     _unbindScrollPosition();
+    if (_ownsController) {
+      _evictPendingProvider();
+    }
     _pendingControllerState = null;
     _pendingControllerTarget = null;
     _detachController();
@@ -847,6 +859,9 @@ final class _PixaImageState extends State<PixaImage> {
       return _buildInactiveSurface(context);
     }
     final PixaProvider provider = _providerFor(request);
+    if (_shouldDefer(provider)) {
+      return _buildDeferredSurface(context, request);
+    }
     Widget image = Image(
       image: provider,
       width: widget.width,
@@ -871,7 +886,9 @@ final class _PixaImageState extends State<PixaImage> {
               request,
             );
           },
-      errorBuilder: _errorBuilder,
+      errorBuilder:
+          (BuildContext context, Object error, StackTrace? stackTrace) =>
+              _errorBuilder(context, error, stackTrace, provider),
     );
 
     if (widget.background != null ||
@@ -945,6 +962,42 @@ final class _PixaImageState extends State<PixaImage> {
     return surface;
   }
 
+  Widget _buildDeferredSurface(BuildContext context, PixaRequest request) {
+    final PixaProgress? progress = switch (_controller.state) {
+      PixaLoading(:final progress) => progress,
+      _ => null,
+    };
+    Widget surface = SizedBox(
+      width: widget.width,
+      height: widget.height,
+      child:
+          widget.progressBuilder?.call(context, progress) ??
+          _progressivePreviewImage(progress) ??
+          _lowResImage(context, request) ??
+          widget.placeholder?.build(context) ??
+          const SizedBox.expand(),
+    );
+    if (widget.background != null || widget.overlay != null) {
+      surface = Stack(
+        fit: StackFit.passthrough,
+        children: <Widget>[
+          if (widget.background != null)
+            Positioned.fill(child: widget.background!),
+          surface,
+          if (widget.overlay != null) Positioned.fill(child: widget.overlay!),
+        ],
+      );
+    }
+    if (widget.circle) {
+      return ClipOval(child: surface);
+    }
+    final BorderRadius? borderRadius = widget.borderRadius;
+    if (borderRadius != null) {
+      return ClipRRect(borderRadius: borderRadius, child: surface);
+    }
+    return surface;
+  }
+
   PixaProvider _providerFor(PixaRequest request) {
     final bool needsProgress = _needsProgressCallback;
     final int generation = _controller.generation;
@@ -953,7 +1006,8 @@ final class _PixaImageState extends State<PixaImage> {
     final PixaAnimationOptions animationOptions = widget.animationOptions;
     final PixaProvider? cached = _cachedProvider;
     if (cached != null &&
-        identical(_cachedProviderRequest, request) &&
+        identical(_cachedProviderSourceRequest, widget.request) &&
+        _cachedProviderRequest == request &&
         _cachedProviderGeneration == generation &&
         _cachedProviderNeedsProgress == needsProgress &&
         identical(_cachedAnimationController, animationController) &&
@@ -967,7 +1021,10 @@ final class _PixaImageState extends State<PixaImage> {
       animationController: animationController,
       animationOptions: animationOptions,
     );
+    _hasPrimaryFrame = false;
+    _failedProvider = null;
     _cachedProvider = provider;
+    _cachedProviderSourceRequest = widget.request;
     _cachedProviderRequest = request;
     _cachedProviderGeneration = generation;
     _cachedProviderNeedsProgress = needsProgress;
@@ -1002,6 +1059,7 @@ final class _PixaImageState extends State<PixaImage> {
             const SizedBox.expand(),
       );
     }
+    _hasPrimaryFrame = true;
     if (!_ownsController) {
       _setControllerState(const PixaCompleted());
     }
@@ -1026,6 +1084,7 @@ final class _PixaImageState extends State<PixaImage> {
     BuildContext context,
     Object error,
     StackTrace? stackTrace,
+    PixaProvider provider,
   ) {
     final PixaFailure failure = error is PixaFailure
         ? error
@@ -1037,7 +1096,10 @@ final class _PixaImageState extends State<PixaImage> {
             originalError: error,
             stackTrace: stackTrace,
           );
-    if (_publishesFailureState) {
+    if (identical(_cachedProvider, provider)) {
+      _failedProvider = provider;
+    }
+    if (_publishesFailureState && identical(_cachedProvider, provider)) {
       _setControllerState(PixaFailed(failure));
     }
     final PixaErrorBuilder? errorBuilder = widget.errorBuilder;
@@ -1082,14 +1144,19 @@ final class _PixaImageState extends State<PixaImage> {
     final PixaRequest? resolvedLowRes = lowRes == null
         ? null
         : _withAutomaticTarget(lowRes, target);
-    if (!_shouldUseAutomaticTarget(request.targetSize, target) &&
+    final bool useAutomaticTarget = _shouldUseAutomaticTarget(
+      request.targetSize,
+      target,
+    );
+    final bool useWidgetFit = widget.fit != null && request.fit != widget.fit;
+    if (!useAutomaticTarget &&
+        !useWidgetFit &&
         identical(resolvedLowRes, lowRes)) {
       return request;
     }
     return request.copyWith(
-      targetSize: _shouldUseAutomaticTarget(request.targetSize, target)
-          ? target
-          : request.targetSize,
+      targetSize: useAutomaticTarget ? target : request.targetSize,
+      fit: useWidgetFit ? widget.fit : null,
       lowRes: resolvedLowRes,
     );
   }
@@ -1244,10 +1311,7 @@ final class _PixaImageState extends State<PixaImage> {
     );
     final bool isActive = _allowsActiveWork(nextState, nextVisibility);
     if (wasActive && !isActive) {
-      final PixaProvider? provider = _cachedProvider;
-      if (provider != null) {
-        PaintingBinding.instance.imageCache.evict(provider);
-      }
+      _evictPendingProvider();
     }
     final bool affectsBuild =
         nextGeneration != _lastObservedGeneration ||
@@ -1324,6 +1388,71 @@ final class _PixaImageState extends State<PixaImage> {
     }
     _bindScrollPosition();
     _scheduleVisibilityUpdate();
+  }
+
+  void _syncScrollDeferral() {
+    if (!_ownsController) {
+      _unbindScrollDeferral();
+      return;
+    }
+    final ScrollPosition? position = Scrollable.maybeOf(context)?.position;
+    final PixaScrollDeferRegistration? current = _scrollDeferRegistration;
+    if (position == null) {
+      _unbindScrollDeferral();
+      return;
+    }
+    if (current != null && identical(current.position, position)) {
+      return;
+    }
+    _unbindScrollDeferral();
+    final PixaScrollDeferRegistration registration = registerPixaScrollDeferral(
+      position: position,
+      context: () => mounted ? context : null,
+      onChanged: _handleScrollDeferralChanged,
+    );
+    _scrollDeferRegistration = registration;
+    _deferUnresolvedWork = registration.deferred;
+  }
+
+  void _unbindScrollDeferral() {
+    _scrollDeferRegistration?.dispose();
+    _scrollDeferRegistration = null;
+    _deferUnresolvedWork = false;
+  }
+
+  void _handleScrollDeferralChanged(bool deferred) {
+    if (!mounted || deferred == _deferUnresolvedWork) {
+      return;
+    }
+    _deferUnresolvedWork = deferred;
+    if (deferred && !_hasPrimaryFrame) {
+      _evictPendingProvider();
+    }
+    setState(() {});
+  }
+
+  bool _shouldDefer(PixaProvider provider) {
+    if (!_ownsController ||
+        !_deferUnresolvedWork ||
+        _hasPrimaryFrame ||
+        identical(_failedProvider, provider)) {
+      return false;
+    }
+    final ImageCacheStatus status = PaintingBinding.instance.imageCache
+        .statusForKey(provider);
+    return !status.keepAlive;
+  }
+
+  void _evictPendingProvider() {
+    final PixaProvider? provider = _cachedProvider;
+    if (provider == null) {
+      return;
+    }
+    final ImageCache imageCache = PaintingBinding.instance.imageCache;
+    final ImageCacheStatus status = imageCache.statusForKey(provider);
+    if (status.pending && !status.keepAlive) {
+      imageCache.evict(provider, includeLive: false);
+    }
   }
 
   void _unbindScrollPosition() {

@@ -79,6 +79,7 @@ final class PixaLargeImageTile {
     ];
     return base.copyWith(
       targetSize: PixaTargetSize(width: decodedWidth, height: decodedHeight),
+      fit: BoxFit.fill,
       processors: processors,
       priority: PixaPriority.high,
       metadata: <String, Object?>{

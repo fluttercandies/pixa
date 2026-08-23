@@ -317,6 +317,87 @@ void main() {
   });
 
   testWidgets(
+    'PixaImage disposal preserves pending work for an external controller',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-external-pending-dispose-');
+      final Completer<Uint8List> bytes = Completer<Uint8List>();
+      final PixaController controller = PixaController();
+      addTearDown(controller.dispose);
+      var sourceLoads = 0;
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('external-pending-dispose', () {
+          sourceLoads += 1;
+          return bytes.future;
+        }),
+        targetSize: const PixaTargetSize(width: 1, height: 1),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PixaImage(controller: controller, request: request),
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+
+      expect(sourceLoads, 1);
+      final Image initialImage = tester.widget<Image>(find.byType(Image));
+      final PixaProvider provider = initialImage.image as PixaProvider;
+      final ImageStreamCompleter completer = PaintingBinding.instance.imageCache
+          .putIfAbsent(
+            provider,
+            () => throw StateError('pending completer must already exist'),
+          )!;
+      expect(
+        PaintingBinding.instance.imageCache.statusForKey(provider).pending,
+        isTrue,
+      );
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+
+      expect(controller.isAttached, isFalse);
+      expect(
+        PaintingBinding.instance.imageCache.statusForKey(provider).pending,
+        isTrue,
+      );
+      expect(
+        PaintingBinding.instance.imageCache.putIfAbsent(
+          provider,
+          () => throw StateError('external pending work must be preserved'),
+        ),
+        same(completer),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PixaImage(controller: controller, request: request),
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+
+      expect(sourceLoads, 1);
+      final Image reattachedImage = tester.widget<Image>(find.byType(Image));
+      expect(reattachedImage.image, provider);
+      expect(
+        PaintingBinding.instance.imageCache.putIfAbsent(
+          provider,
+          () => throw StateError('reattached widget must reuse pending work'),
+        ),
+        same(completer),
+      );
+
+      bytes.complete(_minimalGif());
+      await tester.runAsync(_allowAsyncWork);
+      await _pumpUntil(tester, find.byType(RawImage));
+    },
+  );
+
+  testWidgets(
     'PixaImage pause and cancel evict pending decoded work for external controller',
     (WidgetTester tester) async {
       await _configure('pixa-widget-controller-active-work-');
@@ -481,6 +562,1027 @@ void main() {
     },
   );
 
+  testWidgets('PixaImage evaluates deferral with the scrollable context', (
+    WidgetTester tester,
+  ) async {
+    await _configure('pixa-widget-scroll-context-');
+    final ScrollController scrollController = ScrollController();
+    addTearDown(scrollController.dispose);
+    final Completer<Uint8List> bytes = Completer<Uint8List>();
+    final List<BuildContext> recommendationContexts = <BuildContext>[];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SizedBox(
+          height: 100,
+          child: SingleChildScrollView(
+            controller: scrollController,
+            physics: _ControlledDeferredLoadingPhysics(
+              shouldDefer: () => false,
+              onRecommendation: () {},
+              onContext: recommendationContexts.add,
+            ),
+            child: Column(
+              children: <Widget>[
+                PixaImage(
+                  width: 40,
+                  height: 40,
+                  request: PixaRequest(
+                    source: PixaSource.custom(
+                      'scroll-context',
+                      () => bytes.future,
+                    ),
+                    cachePolicy: const PixaCachePolicy.noStore(),
+                  ),
+                ),
+                const SizedBox(height: 600),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(
+      recommendationContexts,
+      contains(same(scrollController.position.context.notificationContext)),
+    );
+  });
+
+  testWidgets(
+    'PixaImage suspends pending owned work during deferred scrolling and resumes on activity stop',
+    (WidgetTester tester) async {
+      final List<PixaEvent> events = <PixaEvent>[];
+      await _configure(
+        'pixa-widget-deferred-scroll-',
+        observers: <PixaObserver>[PixaCallbackObserver(events.add)],
+      );
+      final ScrollController scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+      final Completer<Uint8List> bytes = Completer<Uint8List>();
+      var sourceLoads = 0;
+      var recommendations = 0;
+      var shouldDefer = false;
+      PixaFailure? observedFailure;
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('deferred-scroll', () {
+          sourceLoads += 1;
+          return bytes.future;
+        }),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SizedBox(
+            height: 100,
+            child: SingleChildScrollView(
+              controller: scrollController,
+              physics: _ControlledDeferredLoadingPhysics(
+                shouldDefer: () => shouldDefer,
+                onRecommendation: () => recommendations += 1,
+              ),
+              child: Column(
+                children: <Widget>[
+                  SizedBox(
+                    width: 40,
+                    height: 40,
+                    child: PixaImage(
+                      width: 40,
+                      height: 40,
+                      request: request,
+                      placeholder: const PixaPlaceholder.widget(
+                        SizedBox(key: Key('deferred-placeholder')),
+                      ),
+                      errorBuilder:
+                          (
+                            BuildContext context,
+                            PixaFailure failure,
+                            VoidCallback retry,
+                          ) {
+                            observedFailure = failure;
+                            return const SizedBox(key: Key('deferred-error'));
+                          },
+                    ),
+                  ),
+                  const SizedBox(height: 600),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+
+      expect(sourceLoads, 1);
+      final Image initialImage = tester.widget<Image>(find.byType(Image));
+      final PixaProvider provider = initialImage.image as PixaProvider;
+      expect(
+        PaintingBinding.instance.imageCache.statusForKey(provider).pending,
+        isTrue,
+      );
+
+      recommendations = 0;
+      shouldDefer = true;
+      scrollController.jumpTo(10);
+      await tester.pump();
+      await tester.pump();
+
+      expect(recommendations, 1);
+      expect(find.byType(Image), findsNothing);
+      expect(find.byKey(const Key('deferred-placeholder')), findsOneWidget);
+      expect(
+        PaintingBinding.instance.imageCache.statusForKey(provider).pending,
+        isFalse,
+      );
+      expect(
+        PaintingBinding.instance.imageCache.statusForKey(provider).live,
+        isFalse,
+      );
+
+      scrollController.position.isScrollingNotifier.value = true;
+      await tester.pump();
+      shouldDefer = false;
+      scrollController.position.isScrollingNotifier.value = false;
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byType(Image), findsOneWidget);
+      expect(
+        PaintingBinding.instance.imageCache.statusForKey(provider).pending,
+        isTrue,
+      );
+
+      bytes.complete(_minimalGif());
+      await tester.runAsync(_allowAsyncWork);
+      await _pumpUntil(tester, find.byType(RawImage));
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+      expect(sourceLoads, 2);
+      expect(observedFailure, isNull);
+      expect(
+        events.where((PixaEvent event) => event.name == 'request.complete'),
+        isNotEmpty,
+      );
+      expect(
+        events.where((PixaEvent event) => event.name == 'decode.complete'),
+        isNotEmpty,
+      );
+      expect(find.byType(RawImage), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'PixaImage keeps failed UI visible during scroll deferral when tap retry is disabled',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-deferred-failure-');
+      final ScrollController scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+      var shouldDefer = false;
+      var sourceLoads = 0;
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('deferred-failure', () async {
+          sourceLoads += 1;
+          throw StateError('expected deferred failure');
+        }),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SizedBox(
+            height: 100,
+            child: SingleChildScrollView(
+              controller: scrollController,
+              physics: _ControlledDeferredLoadingPhysics(
+                shouldDefer: () => shouldDefer,
+                onRecommendation: () {},
+              ),
+              child: Column(
+                children: <Widget>[
+                  SizedBox(
+                    width: 40,
+                    height: 40,
+                    child: PixaImage(
+                      width: 40,
+                      height: 40,
+                      request: request,
+                      tapToRetry: false,
+                      placeholder: const PixaPlaceholder.widget(
+                        SizedBox(key: Key('failed-deferred-placeholder')),
+                      ),
+                      errorBuilder:
+                          (
+                            BuildContext context,
+                            PixaFailure failure,
+                            VoidCallback retry,
+                          ) {
+                            return TextButton(
+                              key: const Key('failed-deferred-retry'),
+                              onPressed: retry,
+                              child: const Text('retry'),
+                            );
+                          },
+                    ),
+                  ),
+                  const SizedBox(height: 600),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await _pumpUntil(tester, find.byKey(const Key('failed-deferred-retry')));
+      await tester.pump();
+
+      expect(sourceLoads, 1);
+      expect(find.byKey(const Key('failed-deferred-retry')), findsOneWidget);
+
+      shouldDefer = true;
+      scrollController.position.isScrollingNotifier.value = true;
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byKey(const Key('failed-deferred-retry')), findsOneWidget);
+      expect(
+        find.byKey(const Key('failed-deferred-placeholder')),
+        findsNothing,
+      );
+      expect(sourceLoads, 1);
+    },
+  );
+
+  testWidgets(
+    'PixaImage defers a replacement request after the previous provider failed',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-deferred-failed-replacement-');
+      final ScrollController scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+      final Completer<Uint8List> replacementBytes = Completer<Uint8List>();
+      var shouldDefer = false;
+      var replacementLoads = 0;
+      PixaRequest currentRequest = PixaRequest(
+        source: PixaSource.custom('failed-before-replacement', () async {
+          throw StateError('expected replacement precursor failure');
+        }),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      final PixaRequest replacementRequest = PixaRequest(
+        source: PixaSource.custom('deferred-replacement', () {
+          replacementLoads += 1;
+          return replacementBytes.future;
+        }),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      late StateSetter updateHost;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (BuildContext context, StateSetter setState) {
+              updateHost = setState;
+              return SizedBox(
+                height: 100,
+                child: SingleChildScrollView(
+                  controller: scrollController,
+                  physics: _ControlledDeferredLoadingPhysics(
+                    shouldDefer: () => shouldDefer,
+                    onRecommendation: () {},
+                  ),
+                  child: Column(
+                    children: <Widget>[
+                      SizedBox(
+                        width: 40,
+                        height: 40,
+                        child: PixaImage(
+                          width: 40,
+                          height: 40,
+                          request: currentRequest,
+                          placeholder: const PixaPlaceholder.widget(
+                            SizedBox(
+                              key: Key('replacement-deferred-placeholder'),
+                            ),
+                          ),
+                          errorBuilder:
+                              (
+                                BuildContext context,
+                                PixaFailure failure,
+                                VoidCallback retry,
+                              ) {
+                                return const SizedBox(
+                                  key: Key('replacement-precursor-error'),
+                                );
+                              },
+                        ),
+                      ),
+                      const SizedBox(height: 600),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await _pumpUntil(
+        tester,
+        find.byKey(const Key('replacement-precursor-error')),
+      );
+
+      shouldDefer = true;
+      scrollController.position.isScrollingNotifier.value = true;
+      await tester.pump();
+      updateHost(() => currentRequest = replacementRequest);
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+
+      expect(replacementLoads, 0);
+      expect(
+        find.byKey(const Key('replacement-deferred-placeholder')),
+        findsOneWidget,
+      );
+      expect(find.byType(Image), findsNothing);
+
+      shouldDefer = false;
+      scrollController.position.isScrollingNotifier.value = false;
+      await tester.pump();
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+
+      expect(replacementLoads, 1);
+      expect(find.byType(Image), findsOneWidget);
+
+      replacementBytes.complete(_minimalGif());
+      await tester.runAsync(_allowAsyncWork);
+      await _pumpUntil(tester, find.byType(RawImage));
+    },
+  );
+
+  testWidgets(
+    'PixaImage shares one deferred-loading recommendation across owned items',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-shared-scroll-defer-');
+      final ScrollController scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+      final List<Completer<Uint8List>> bytes =
+          List<Completer<Uint8List>>.generate(3, (_) => Completer<Uint8List>());
+      var sourceLoads = 0;
+      var recommendations = 0;
+      var shouldDefer = false;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SizedBox(
+            height: 100,
+            child: SingleChildScrollView(
+              controller: scrollController,
+              physics: _ControlledDeferredLoadingPhysics(
+                shouldDefer: () => shouldDefer,
+                onRecommendation: () => recommendations += 1,
+              ),
+              child: Column(
+                children: <Widget>[
+                  for (var index = 0; index < bytes.length; index++)
+                    SizedBox(
+                      width: 40,
+                      height: 40,
+                      child: PixaImage(
+                        request: PixaRequest(
+                          source: PixaSource.custom(
+                            'shared-scroll-defer-$index',
+                            () {
+                              sourceLoads += 1;
+                              return bytes[index].future;
+                            },
+                          ),
+                          cachePolicy: const PixaCachePolicy.noStore(),
+                        ),
+                        placeholder: PixaPlaceholder.widget(
+                          SizedBox(key: Key('shared-placeholder-$index')),
+                        ),
+                      ),
+                    ),
+                  const SizedBox(height: 600),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+
+      expect(sourceLoads, 3);
+      recommendations = 0;
+      shouldDefer = true;
+      scrollController.jumpTo(10);
+      await tester.pump();
+      await tester.pump();
+
+      expect(recommendations, 1);
+      expect(find.byType(Image), findsNothing);
+      for (var index = 0; index < bytes.length; index++) {
+        expect(find.byKey(Key('shared-placeholder-$index')), findsOneWidget);
+      }
+    },
+  );
+
+  testWidgets(
+    'PixaImage keeps a decoded cache hit visible during initial deferral',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-deferred-cache-hit-');
+      final ScrollController scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('deferred-cache-hit', () async {
+          throw StateError('decoded cache should satisfy this widget test');
+        }),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      const PixaTargetSize target = PixaTargetSize(width: 1, height: 1);
+      final PixaProvider provider = PixaProvider(
+        request: request.copyWith(targetSize: target),
+      );
+      await _seedDecodedCache(tester, provider.request);
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+      expect(
+        PaintingBinding.instance.imageCache.statusForKey(provider).keepAlive,
+        isTrue,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(devicePixelRatio: 1),
+            child: SizedBox(
+              height: 100,
+              child: SingleChildScrollView(
+                controller: scrollController,
+                physics: _ControlledDeferredLoadingPhysics(
+                  shouldDefer: () => true,
+                  onRecommendation: () {},
+                ),
+                child: Column(
+                  children: <Widget>[
+                    SizedBox(
+                      width: 1,
+                      height: 1,
+                      child: PixaImage(
+                        width: 1,
+                        height: 1,
+                        request: request,
+                        placeholder: const PixaPlaceholder.widget(
+                          SizedBox(key: Key('cache-hit-placeholder')),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 600),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await _pumpUntil(tester, find.byType(RawImage));
+
+      expect(find.byType(RawImage), findsOneWidget);
+      expect(find.byKey(const Key('cache-hit-placeholder')), findsNothing);
+      expect(
+        PaintingBinding.instance.imageCache.statusForKey(provider).keepAlive,
+        isTrue,
+      );
+    },
+  );
+
+  testWidgets(
+    'PixaImage keeps its primary frame visible after scrolling defers new work',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-deferred-primary-frame-');
+      final ScrollController scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+      var shouldDefer = false;
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('deferred-primary-frame', () async {
+          throw StateError('decoded cache should satisfy this widget test');
+        }),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      await _seedDecodedCache(
+        tester,
+        request.copyWith(targetSize: const PixaTargetSize(width: 1, height: 1)),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(devicePixelRatio: 1),
+            child: SizedBox(
+              height: 100,
+              child: SingleChildScrollView(
+                controller: scrollController,
+                physics: _ControlledDeferredLoadingPhysics(
+                  shouldDefer: () => shouldDefer,
+                  onRecommendation: () {},
+                ),
+                child: Column(
+                  children: <Widget>[
+                    SizedBox(
+                      width: 1,
+                      height: 1,
+                      child: PixaImage(
+                        width: 1,
+                        height: 1,
+                        request: request,
+                        placeholder: const PixaPlaceholder.widget(
+                          SizedBox(key: Key('primary-frame-placeholder')),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 600),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await _pumpUntil(tester, find.byType(RawImage));
+
+      shouldDefer = true;
+      scrollController.jumpTo(10);
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byType(RawImage), findsOneWidget);
+      expect(find.byKey(const Key('primary-frame-placeholder')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'PixaImage deferral preserves an external shared-key consumer and completer',
+    (WidgetTester tester) async {
+      final List<PixaEvent> events = <PixaEvent>[];
+      await _configure(
+        'pixa-widget-deferred-shared-key-',
+        observers: <PixaObserver>[PixaCallbackObserver(events.add)],
+      );
+      final ScrollController scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+      final PixaController externalController = PixaController();
+      addTearDown(externalController.dispose);
+      final Completer<Uint8List> bytes = Completer<Uint8List>();
+      var sourceLoads = 0;
+      var shouldDefer = false;
+      PixaFailure? observedFailure;
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('deferred-shared-key', () {
+          sourceLoads += 1;
+          return bytes.future;
+        }),
+        targetSize: const PixaTargetSize(width: 1, height: 1),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SizedBox(
+            height: 100,
+            child: SingleChildScrollView(
+              controller: scrollController,
+              physics: _ControlledDeferredLoadingPhysics(
+                shouldDefer: () => shouldDefer,
+                onRecommendation: () {},
+              ),
+              child: Column(
+                children: <Widget>[
+                  PixaImage(
+                    key: const Key('owned-shared-image'),
+                    width: 1,
+                    height: 1,
+                    request: request,
+                    placeholder: const PixaPlaceholder.widget(
+                      SizedBox(key: Key('owned-shared-placeholder')),
+                    ),
+                    errorBuilder:
+                        (
+                          BuildContext context,
+                          PixaFailure failure,
+                          VoidCallback retry,
+                        ) {
+                          observedFailure = failure;
+                          return const SizedBox(key: Key('shared-error'));
+                        },
+                  ),
+                  PixaImage(
+                    key: const Key('external-shared-image'),
+                    controller: externalController,
+                    width: 1,
+                    height: 1,
+                    request: request,
+                    placeholder: const PixaPlaceholder.widget(
+                      SizedBox(key: Key('external-shared-placeholder')),
+                    ),
+                    errorBuilder:
+                        (
+                          BuildContext context,
+                          PixaFailure failure,
+                          VoidCallback retry,
+                        ) {
+                          observedFailure = failure;
+                          return const SizedBox(key: Key('shared-error'));
+                        },
+                  ),
+                  const SizedBox(height: 600),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+
+      expect(sourceLoads, 1);
+      final Image externalImage = tester.widget<Image>(
+        find.descendant(
+          of: find.byKey(const Key('external-shared-image')),
+          matching: find.byType(Image),
+        ),
+      );
+      final PixaProvider provider = externalImage.image as PixaProvider;
+      final ImageStreamCompleter completer = PaintingBinding.instance.imageCache
+          .putIfAbsent(
+            provider,
+            () => throw StateError('shared completer must already exist'),
+          )!;
+
+      shouldDefer = true;
+      scrollController.position.isScrollingNotifier.value = true;
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byKey(const Key('owned-shared-placeholder')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('external-shared-image')),
+          matching: find.byType(Image),
+        ),
+        findsOneWidget,
+      );
+      expect(sourceLoads, 1);
+      expect(
+        PaintingBinding.instance.imageCache.putIfAbsent(
+          provider,
+          () => throw StateError('live shared completer must be preserved'),
+        ),
+        same(completer),
+      );
+
+      shouldDefer = false;
+      scrollController.position.isScrollingNotifier.value = false;
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byType(Image), findsNWidgets(2));
+      expect(sourceLoads, 1);
+      expect(
+        PaintingBinding.instance.imageCache.putIfAbsent(
+          provider,
+          () => throw StateError('resumed item must reuse shared completer'),
+        ),
+        same(completer),
+      );
+
+      bytes.complete(_minimalGif());
+      await tester.runAsync(_allowAsyncWork);
+      await _pumpUntil(tester, find.byType(RawImage));
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+      expect(
+        find.byType(RawImage),
+        findsNWidgets(2),
+        reason:
+            'failure=$observedFailure events=${events.map((PixaEvent event) => event.name).toList()} status=${PaintingBinding.instance.imageCache.statusForKey(provider)}',
+      );
+      expect(sourceLoads, 1);
+    },
+  );
+
+  testWidgets(
+    'PixaImage disposed during deferral does not resume source work',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-deferred-dispose-');
+      final ScrollController scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+      final Completer<Uint8List> bytes = Completer<Uint8List>();
+      var sourceLoads = 0;
+      var recommendations = 0;
+      var shouldDefer = false;
+      var showImage = true;
+      late StateSetter setHostState;
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('deferred-dispose', () {
+          sourceLoads += 1;
+          return bytes.future;
+        }),
+        targetSize: const PixaTargetSize(width: 1, height: 1),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (BuildContext context, StateSetter setState) {
+              setHostState = setState;
+              return SizedBox(
+                height: 100,
+                child: SingleChildScrollView(
+                  controller: scrollController,
+                  physics: _ControlledDeferredLoadingPhysics(
+                    shouldDefer: () => shouldDefer,
+                    onRecommendation: () => recommendations += 1,
+                  ),
+                  child: Column(
+                    children: <Widget>[
+                      if (showImage)
+                        PixaImage(
+                          width: 1,
+                          height: 1,
+                          request: request,
+                          placeholder: const PixaPlaceholder.widget(
+                            SizedBox(key: Key('dispose-deferred-placeholder')),
+                          ),
+                        ),
+                      const SizedBox(height: 600),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+      expect(sourceLoads, 1);
+
+      shouldDefer = true;
+      scrollController.position.isScrollingNotifier.value = true;
+      await tester.pump();
+      expect(
+        find.byKey(const Key('dispose-deferred-placeholder')),
+        findsOneWidget,
+      );
+
+      setHostState(() => showImage = false);
+      await tester.pump();
+      recommendations = 0;
+      shouldDefer = false;
+      scrollController.position.isScrollingNotifier.value = false;
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+
+      expect(recommendations, 0);
+      expect(sourceLoads, 1);
+      expect(find.byType(PixaImage), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'PixaImage resumes only the latest request after a deferred replacement',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-deferred-request-replacement-');
+      final ScrollController scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+      final Completer<Uint8List> firstBytes = Completer<Uint8List>();
+      final Completer<Uint8List> secondBytes = Completer<Uint8List>();
+      var firstLoads = 0;
+      var secondLoads = 0;
+      var shouldDefer = false;
+      PixaFailure? observedFailure;
+      final PixaRequest firstRequest = PixaRequest(
+        source: PixaSource.custom('deferred-request-first', () {
+          firstLoads += 1;
+          return firstBytes.future;
+        }),
+        targetSize: const PixaTargetSize(width: 1, height: 1),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      final PixaRequest secondRequest = PixaRequest(
+        source: PixaSource.custom('deferred-request-second', () {
+          secondLoads += 1;
+          return secondBytes.future;
+        }),
+        targetSize: const PixaTargetSize(width: 1, height: 1),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      PixaRequest currentRequest = firstRequest;
+      late StateSetter setHostState;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (BuildContext context, StateSetter setState) {
+              setHostState = setState;
+              return SizedBox(
+                height: 100,
+                child: SingleChildScrollView(
+                  controller: scrollController,
+                  physics: _ControlledDeferredLoadingPhysics(
+                    shouldDefer: () => shouldDefer,
+                    onRecommendation: () {},
+                  ),
+                  child: Column(
+                    children: <Widget>[
+                      PixaImage(
+                        width: 1,
+                        height: 1,
+                        request: currentRequest,
+                        placeholder: const PixaPlaceholder.widget(
+                          SizedBox(key: Key('replacement-placeholder')),
+                        ),
+                        errorBuilder:
+                            (
+                              BuildContext context,
+                              PixaFailure failure,
+                              VoidCallback retry,
+                            ) {
+                              observedFailure = failure;
+                              return const SizedBox(
+                                key: Key('replacement-error'),
+                              );
+                            },
+                      ),
+                      const SizedBox(height: 600),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+      expect(firstLoads, 1);
+      expect(secondLoads, 0);
+
+      shouldDefer = true;
+      scrollController.position.isScrollingNotifier.value = true;
+      await tester.pump();
+      setHostState(() => currentRequest = secondRequest);
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+
+      expect(firstLoads, 1);
+      expect(secondLoads, 0);
+      expect(find.byKey(const Key('replacement-placeholder')), findsOneWidget);
+
+      shouldDefer = false;
+      scrollController.position.isScrollingNotifier.value = false;
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+      expect(firstLoads, 1);
+      expect(secondLoads, 1);
+
+      secondBytes.complete(_minimalGif());
+      await tester.runAsync(_allowAsyncWork);
+      await _pumpUntil(tester, find.byType(RawImage));
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+
+      expect(observedFailure, isNull);
+      expect(find.byType(RawImage), findsOneWidget);
+      expect(firstLoads, 1);
+      expect(secondLoads, 1);
+      firstBytes.complete(_minimalGif());
+    },
+  );
+
+  testWidgets(
+    'PixaImage replaces its scroll coordinator without stale callbacks',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-scroll-position-replacement-');
+      final ScrollController firstController = ScrollController();
+      final ScrollController secondController = ScrollController();
+      addTearDown(firstController.dispose);
+      addTearDown(secondController.dispose);
+      final Completer<Uint8List> bytes = Completer<Uint8List>();
+      final GlobalKey imageKey = GlobalKey();
+      var firstRecommendations = 0;
+      var secondRecommendations = 0;
+      var shouldDefer = false;
+      var useFirstPosition = true;
+      late StateSetter setHostState;
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom(
+          'scroll-position-replacement',
+          () => bytes.future,
+        ),
+        targetSize: const PixaTargetSize(width: 1, height: 1),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+
+      Widget image() => PixaImage(
+        key: imageKey,
+        width: 1,
+        height: 1,
+        request: request,
+        placeholder: const PixaPlaceholder.widget(
+          SizedBox(key: Key('position-replacement-placeholder')),
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (BuildContext context, StateSetter setState) {
+              setHostState = setState;
+              return Column(
+                children: <Widget>[
+                  SizedBox(
+                    height: 100,
+                    child: SingleChildScrollView(
+                      controller: firstController,
+                      physics: _ControlledDeferredLoadingPhysics(
+                        shouldDefer: () => shouldDefer,
+                        onRecommendation: () => firstRecommendations += 1,
+                      ),
+                      child: Column(
+                        children: <Widget>[
+                          if (useFirstPosition) image(),
+                          const SizedBox(height: 600),
+                        ],
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    height: 100,
+                    child: SingleChildScrollView(
+                      controller: secondController,
+                      physics: _ControlledDeferredLoadingPhysics(
+                        shouldDefer: () => shouldDefer,
+                        onRecommendation: () => secondRecommendations += 1,
+                      ),
+                      child: Column(
+                        children: <Widget>[
+                          if (!useFirstPosition) image(),
+                          const SizedBox(height: 600),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+
+      setHostState(() => useFirstPosition = false);
+      await tester.pump();
+      await tester.pump();
+      firstRecommendations = 0;
+      secondRecommendations = 0;
+      shouldDefer = true;
+
+      firstController.jumpTo(10);
+      await tester.pump();
+      await tester.pump();
+      expect(firstRecommendations, 0);
+      expect(find.byType(Image), findsOneWidget);
+
+      secondController.jumpTo(10);
+      await tester.pump();
+      await tester.pump();
+      expect(secondRecommendations, 1);
+      expect(
+        find.byKey(const Key('position-replacement-placeholder')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('PixaImage ignores stale visibility callbacks after disposal', (
     WidgetTester tester,
   ) async {
@@ -584,6 +1686,38 @@ void main() {
     await tester.pump();
   });
 
+  testWidgets('PixaImage applies widget fit to its automatic request', (
+    WidgetTester tester,
+  ) async {
+    await _configure('pixa-widget-layout-fit-');
+    final Completer<Uint8List> bytes = Completer<Uint8List>();
+    final PixaRequest request = PixaRequest(
+      source: PixaSource.custom('layout-fit', () => bytes.future),
+      cachePolicy: const PixaCachePolicy.noStore(),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MediaQuery(
+          data: const MediaQueryData(devicePixelRatio: 2),
+          child: SizedBox(
+            width: 80,
+            height: 40,
+            child: PixaImage(request: request, fit: BoxFit.cover),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final Image image = tester.widget<Image>(find.byType(Image).first);
+    final PixaProvider provider = image.image as PixaProvider;
+    expect(provider.request.fit, BoxFit.cover);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
   testWidgets('PixaImage preserves explicit request target size', (
     WidgetTester tester,
   ) async {
@@ -660,7 +1794,10 @@ void main() {
   });
 }
 
-Future<void> _configure(String prefix) async {
+Future<void> _configure(
+  String prefix, {
+  List<PixaObserver> observers = const <PixaObserver>[],
+}) async {
   final ImageCache imageCache = PaintingBinding.instance.imageCache;
   imageCache.clear();
   imageCache.clearLiveImages();
@@ -670,7 +1807,9 @@ Future<void> _configure(String prefix) async {
   });
   final Directory cacheRoot = Directory.systemTemp.createTempSync(prefix);
   addTearDown(() => cacheRoot.delete(recursive: true));
-  await Pixa.configure(PixaConfig(cacheRootPath: cacheRoot.path));
+  await Pixa.configure(
+    PixaConfig(cacheRootPath: cacheRoot.path, observers: observers),
+  );
 }
 
 Future<void> _pumpUntil(
@@ -728,6 +1867,40 @@ final class _BuildCounter extends StatelessWidget {
   }
 }
 
+final class _ControlledDeferredLoadingPhysics extends ScrollPhysics {
+  const _ControlledDeferredLoadingPhysics({
+    required this.shouldDefer,
+    required this.onRecommendation,
+    this.onContext,
+    super.parent,
+  });
+
+  final bool Function() shouldDefer;
+  final VoidCallback onRecommendation;
+  final ValueChanged<BuildContext>? onContext;
+
+  @override
+  _ControlledDeferredLoadingPhysics applyTo(ScrollPhysics? ancestor) {
+    return _ControlledDeferredLoadingPhysics(
+      shouldDefer: shouldDefer,
+      onRecommendation: onRecommendation,
+      onContext: onContext,
+      parent: buildParent(ancestor),
+    );
+  }
+
+  @override
+  bool recommendDeferredLoading(
+    double velocity,
+    ScrollMetrics metrics,
+    BuildContext context,
+  ) {
+    onRecommendation();
+    onContext?.call(context);
+    return shouldDefer();
+  }
+}
+
 Uint8List _progressiveJpegWithScan() {
   return base64Decode(
     '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQO'
@@ -744,4 +1917,44 @@ Uint8List _progressiveJpegWithScan() {
     'T8Qtaz/xAAXEAEBAQEAAAAAAAAAAAAAAAABEQAh/9oACAEBAAE/EHqSlKbKzrv'
     '/2Q==',
   );
+}
+
+Uint8List _minimalGif() {
+  return Uint8List.fromList(<int>[
+    0x47,
+    0x49,
+    0x46,
+    0x38,
+    0x39,
+    0x61,
+    0x01,
+    0x00,
+    0x01,
+    0x00,
+    0x80,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0xff,
+    0xff,
+    0xff,
+    0x2c,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x01,
+    0x00,
+    0x01,
+    0x00,
+    0x00,
+    0x02,
+    0x02,
+    0x4c,
+    0x01,
+    0x00,
+    0x3b,
+  ]);
 }

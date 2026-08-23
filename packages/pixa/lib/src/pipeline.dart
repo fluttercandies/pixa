@@ -251,7 +251,7 @@ final class PixaPipeline {
       final _InflightRuntimeLoad inflight = next;
       _markDequeued(inflight);
       if (inflight.isCancelled || inflight.listeners.isEmpty) {
-        _inflight.remove(inflight.inflightKey);
+        _removeInflight(inflight);
         continue;
       }
       inflight.isStarted = true;
@@ -341,7 +341,7 @@ final class PixaPipeline {
     inflight.isCancelled = true;
     inflight.notifyCancelled();
     _markDequeued(inflight);
-    _inflight.remove(inflight.inflightKey);
+    _removeInflight(inflight);
     _totalBackpressureDropped++;
     final List<_PipelineListener> listeners = List<_PipelineListener>.of(
       inflight.listeners,
@@ -502,7 +502,7 @@ final class PixaPipeline {
       }
     } finally {
       _activeRuntimeLoads--;
-      _inflight.remove(inflight.inflightKey);
+      _removeInflight(inflight);
       _pumpScheduler();
     }
   }
@@ -1240,7 +1240,7 @@ final class PixaPipeline {
       inflight.isCancelled = true;
       inflight.notifyCancelled();
       _markDequeued(inflight);
-      _inflight.remove(inflight.inflightKey);
+      _removeInflight(inflight);
       _emit(
         PixaEvent(
           requestId: inflight.rootRequestId,
@@ -1252,6 +1252,8 @@ final class PixaPipeline {
       );
       _pumpScheduler();
     } else if (inflight.listeners.isEmpty && inflight.isStarted) {
+      inflight.isCancelled = true;
+      _removeInflight(inflight);
       inflight.notifyCancelled();
       inflight.runtimeCancelToken?.cancel();
       _emit(
@@ -1263,6 +1265,12 @@ final class PixaPipeline {
           durationMicros: _elapsedSince(inflight.startedAtMicros),
         ),
       );
+    }
+  }
+
+  void _removeInflight(_InflightRuntimeLoad inflight) {
+    if (identical(_inflight[inflight.inflightKey], inflight)) {
+      _inflight.remove(inflight.inflightKey);
     }
   }
 

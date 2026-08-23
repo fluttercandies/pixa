@@ -521,6 +521,59 @@ void main() {
   });
 
   test(
+    'new listener does not coalesce onto a started load after final cancellation',
+    () async {
+      final Completer<Uint8List> firstBytes = Completer<Uint8List>();
+      final Completer<Uint8List> secondBytes = Completer<Uint8List>();
+      final Completer<void> firstStarted = Completer<void>();
+      var sourceLoads = 0;
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('cancelled-then-resumed', () {
+          sourceLoads += 1;
+          if (sourceLoads == 1) {
+            firstStarted.complete();
+            return firstBytes.future;
+          }
+          return secondBytes.future;
+        }),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      final PixaPipeline pipeline = PixaPipeline(
+        cacheRootPath: '',
+        maxConcurrentRuntimeLoads: 1,
+      );
+
+      final PixaPipelineHandle first = pipeline.startLoad(request);
+      await firstStarted.future.timeout(const Duration(seconds: 5));
+      first.cancel();
+      await expectLater(
+        first.future,
+        throwsA(
+          isA<PixaFailure>().having(
+            (PixaFailure failure) => failure.stage,
+            'stage',
+            PixaStage.cancel,
+          ),
+        ),
+      );
+
+      final PixaPipelineHandle resumed = pipeline.startLoad(request);
+      await Future<void>.delayed(Duration.zero);
+      final statsAfterResume = pipeline.schedulerStats();
+      firstBytes.complete(_minimalGif());
+      secondBytes.complete(_minimalGif());
+      final PixaPipelineLoad resumedLoad = await resumed.future.timeout(
+        const Duration(seconds: 5),
+      );
+      resumedLoad.dispose();
+
+      expect(statsAfterResume.totalQueued, 2);
+      expect(statsAfterResume.totalCoalesced, 0);
+      expect(sourceLoads, 2);
+    },
+  );
+
+  test(
     'registered Dart fetcher handles explicit custom source with observer spans',
     () async {
       final List<PixaEvent> events = <PixaEvent>[];

@@ -33,7 +33,7 @@ final class Pixa {
   Pixa._();
 
   /// Current core package version used for plugin compatibility checks.
-  static const String version = '1.0.0';
+  static const String version = '1.0.1';
 
   static PixaConfig _config = const PixaConfig();
   static PixaPipeline? _pipeline;

@@ -66,6 +66,286 @@ void main() {
     expect(failure.safeMessage, contains('max decoded pixels 100'));
   });
 
+  test(
+    'PixaProvider preserves source ratio for non-fill codec targets',
+    () async {
+      final Directory cacheRoot = await Directory.systemTemp.createTemp(
+        'pixa-provider-fit-target-',
+      );
+      addTearDown(() => cacheRoot.delete(recursive: true));
+      await Pixa.configure(PixaConfig(cacheRootPath: cacheRoot.path));
+
+      final List<
+        ({
+          String name,
+          BoxFit? fit,
+          PixaTargetSize target,
+          int? width,
+          int? height,
+        })
+      >
+      cases =
+          <
+            ({
+              String name,
+              BoxFit? fit,
+              PixaTargetSize target,
+              int? width,
+              int? height,
+            })
+          >[
+            (
+              name: 'cover',
+              fit: BoxFit.cover,
+              target: const PixaTargetSize(width: 200, height: 200),
+              width: 200,
+              height: null,
+            ),
+            (
+              name: 'contain',
+              fit: BoxFit.contain,
+              target: const PixaTargetSize(width: 200, height: 200),
+              width: null,
+              height: 200,
+            ),
+            (
+              name: 'fill',
+              fit: BoxFit.fill,
+              target: const PixaTargetSize(width: 200, height: 200),
+              width: 200,
+              height: 200,
+            ),
+            (
+              name: 'fit-width',
+              fit: BoxFit.fitWidth,
+              target: const PixaTargetSize(width: 200, height: 200),
+              width: 200,
+              height: null,
+            ),
+            (
+              name: 'fit-height',
+              fit: BoxFit.fitHeight,
+              target: const PixaTargetSize(width: 200, height: 200),
+              width: null,
+              height: 200,
+            ),
+            (
+              name: 'scale-down',
+              fit: BoxFit.scaleDown,
+              target: const PixaTargetSize(width: 200, height: 200),
+              width: null,
+              height: 200,
+            ),
+            (
+              name: 'default-scale-down',
+              fit: null,
+              target: const PixaTargetSize(width: 200, height: 200),
+              width: null,
+              height: 200,
+            ),
+            (
+              name: 'none',
+              fit: BoxFit.none,
+              target: const PixaTargetSize(width: 200, height: 200),
+              width: null,
+              height: null,
+            ),
+            (
+              name: 'none-single-width',
+              fit: BoxFit.none,
+              target: const PixaTargetSize(width: 200),
+              width: null,
+              height: null,
+            ),
+            (
+              name: 'none-single-height',
+              fit: BoxFit.none,
+              target: const PixaTargetSize(height: 200),
+              width: null,
+              height: null,
+            ),
+            (
+              name: 'single-width',
+              fit: BoxFit.cover,
+              target: const PixaTargetSize(width: 200),
+              width: 200,
+              height: null,
+            ),
+            (
+              name: 'single-height',
+              fit: BoxFit.cover,
+              target: const PixaTargetSize(height: 200),
+              width: null,
+              height: 200,
+            ),
+            (
+              name: 'no-upscale',
+              fit: BoxFit.cover,
+              target: const PixaTargetSize(width: 800, height: 1600),
+              width: null,
+              height: null,
+            ),
+          ];
+
+      for (final testCase in cases) {
+        final ui.TargetImageSize target = await _captureEngineTarget(
+          id: testCase.name,
+          target: testCase.target,
+          fit: testCase.fit,
+          intrinsicWidth: 400,
+          intrinsicHeight: 800,
+        );
+        expect(target.width, testCase.width, reason: testCase.name);
+        expect(target.height, testCase.height, reason: testCase.name);
+      }
+    },
+  );
+
+  test(
+    'PixaProvider validates pixels using the fit-aware codec target',
+    () async {
+      final Directory cacheRoot = await Directory.systemTemp.createTemp(
+        'pixa-provider-fit-limit-',
+      );
+      addTearDown(() => cacheRoot.delete(recursive: true));
+      await Pixa.configure(PixaConfig(cacheRootPath: cacheRoot.path));
+      final PixaProvider provider = PixaProvider(
+        request: PixaRequest(
+          source: PixaSource.custom('fit-limit', () async => _minimalGif()),
+          targetSize: const PixaTargetSize(width: 200, height: 200),
+          fit: BoxFit.cover,
+          cachePolicy: const PixaCachePolicy.noStore(),
+          limits: const PixaRequestLimits(maxDecodedPixels: 60000),
+        ),
+      );
+      final ImageStreamCompleter completer = provider.loadImage(provider, (
+        ui.ImmutableBuffer buffer, {
+        ui.TargetImageSizeCallback? getTargetSize,
+      }) async {
+        getTargetSize!(400, 800);
+        throw StateError('fit-aware pixel limit should reject before decoding');
+      });
+      final Completer<Object> errorCompleter = Completer<Object>();
+      final ImageStreamListener listener = ImageStreamListener(
+        (ImageInfo image, bool synchronousCall) {
+          fail('fit-aware pixel limit should not produce an image');
+        },
+        onError: (Object error, StackTrace? stackTrace) {
+          if (!errorCompleter.isCompleted) {
+            errorCompleter.complete(error);
+          }
+        },
+      );
+
+      completer.addListener(listener);
+      final Object error = await errorCompleter.future.timeout(
+        const Duration(seconds: 5),
+      );
+      completer.removeListener(listener);
+
+      expect(error, isA<PixaFailure>());
+      expect((error as PixaFailure).safeMessage, contains('200x400'));
+    },
+  );
+
+  test(
+    'PixaProvider validates single-axis targets with Flutter codec rounding',
+    () async {
+      final Directory cacheRoot = await Directory.systemTemp.createTemp(
+        'pixa-provider-codec-rounding-',
+      );
+      addTearDown(() => cacheRoot.delete(recursive: true));
+      await Pixa.configure(PixaConfig(cacheRootPath: cacheRoot.path));
+      final List<
+        ({
+          String name,
+          PixaTargetSize target,
+          int intrinsicWidth,
+          int intrinsicHeight,
+          int width,
+          int height,
+        })
+      >
+      cases =
+          <
+            ({
+              String name,
+              PixaTargetSize target,
+              int intrinsicWidth,
+              int intrinsicHeight,
+              int width,
+              int height,
+            })
+          >[
+            (
+              name: 'width-floor',
+              target: const PixaTargetSize(width: 2),
+              intrinsicWidth: 3,
+              intrinsicHeight: 2,
+              width: 2,
+              height: 1,
+            ),
+            (
+              name: 'height-round',
+              target: const PixaTargetSize(height: 1),
+              intrinsicWidth: 4,
+              intrinsicHeight: 3,
+              width: 1,
+              height: 1,
+            ),
+          ];
+
+      for (final testCase in cases) {
+        final PixaProvider provider = PixaProvider(
+          request: PixaRequest(
+            source: PixaSource.custom(
+              'codec-rounding-${testCase.name}',
+              () async => _minimalGif(),
+            ),
+            targetSize: testCase.target,
+            fit: BoxFit.cover,
+            cachePolicy: const PixaCachePolicy.noStore(),
+            limits: PixaRequestLimits(
+              maxDecodedPixels: testCase.width * testCase.height,
+            ),
+          ),
+        );
+        ui.TargetImageSize? captured;
+        final ImageStreamCompleter completer = provider.loadImage(provider, (
+          ui.ImmutableBuffer buffer, {
+          ui.TargetImageSizeCallback? getTargetSize,
+        }) async {
+          captured = getTargetSize!(
+            testCase.intrinsicWidth,
+            testCase.intrinsicHeight,
+          );
+          throw StateError('codec callback reached');
+        });
+        final Completer<Object> errorCompleter = Completer<Object>();
+        final ImageStreamListener listener = ImageStreamListener(
+          (ImageInfo image, bool synchronousCall) {
+            fail('codec rounding test should not produce an image');
+          },
+          onError: (Object error, StackTrace? stackTrace) {
+            if (!errorCompleter.isCompleted) {
+              errorCompleter.complete(error);
+            }
+          },
+        );
+
+        completer.addListener(listener);
+        final Object error = await errorCompleter.future.timeout(
+          const Duration(seconds: 5),
+        );
+        completer.removeListener(listener);
+
+        expect(error, isA<StateError>(), reason: testCase.name);
+        expect(captured?.width, testCase.target.width, reason: testCase.name);
+        expect(captured?.height, testCase.target.height, reason: testCase.name);
+      }
+    },
+  );
+
   test('PixaProvider emits decode failure timing span', () async {
     final Directory cacheRoot = await Directory.systemTemp.createTemp(
       'pixa-provider-decode-test-',
@@ -1575,6 +1855,103 @@ void main() {
     expect(displayDecoder['hasRuntimeDisplayBackend'], isTrue);
   });
 
+  test('runtime display cover target preserves source ratio', () async {
+    final Directory cacheRoot = await Directory.systemTemp.createTemp(
+      'pixa-provider-runtime-cover-',
+    );
+    addTearDown(() => cacheRoot.delete(recursive: true));
+    await Pixa.configure(PixaConfig(cacheRootPath: cacheRoot.path));
+    final PixaProvider provider = PixaProvider(
+      request: PixaRequest(
+        source: PixaSource.bytes(_wbmp2x4Bytes(), id: 'runtime-cover'),
+        targetSize: const PixaTargetSize(width: 1, height: 1),
+        fit: BoxFit.cover,
+        cachePolicy: const PixaCachePolicy.noStore(),
+        decoderOptions: const <String, Object?>{'displayBackend': 'runtime'},
+      ),
+    );
+    final ImageStreamCompleter completer = provider.loadImage(provider, (
+      ui.ImmutableBuffer buffer, {
+      ui.TargetImageSizeCallback? getTargetSize,
+    }) async {
+      throw StateError('runtime display backend must not call engineDecode');
+    });
+    final Completer<ImageInfo> imageCompleter = Completer<ImageInfo>();
+    final ImageStreamListener listener = ImageStreamListener((
+      ImageInfo image,
+      bool synchronousCall,
+    ) {
+      if (!imageCompleter.isCompleted) {
+        imageCompleter.complete(image);
+      }
+    });
+
+    completer.addListener(listener);
+    final ImageInfo image = await imageCompleter.future.timeout(
+      const Duration(seconds: 5),
+    );
+    completer.removeListener(listener);
+    addTearDown(image.dispose);
+
+    expect(image.image.width, 1);
+    expect(image.image.height, 2);
+  });
+
+  test(
+    'runtime display keeps intrinsic pixel limits before target downscaling',
+    () async {
+      final Directory cacheRoot = await Directory.systemTemp.createTemp(
+        'pixa-provider-runtime-intrinsic-limit-',
+      );
+      addTearDown(() => cacheRoot.delete(recursive: true));
+      await Pixa.configure(PixaConfig(cacheRootPath: cacheRoot.path));
+      final PixaProvider provider = PixaProvider(
+        request: PixaRequest(
+          source: PixaSource.bytes(
+            _wbmp2x4Bytes(),
+            id: 'runtime-intrinsic-limit',
+          ),
+          targetSize: const PixaTargetSize(width: 1, height: 1),
+          fit: BoxFit.cover,
+          cachePolicy: const PixaCachePolicy.noStore(),
+          decoderOptions: const <String, Object?>{'displayBackend': 'runtime'},
+          limits: const PixaRequestLimits(maxDecodedPixels: 4),
+        ),
+      );
+      final ImageStreamCompleter completer = provider.loadImage(provider, (
+        ui.ImmutableBuffer buffer, {
+        ui.TargetImageSizeCallback? getTargetSize,
+      }) async {
+        throw StateError('runtime display backend must not call engineDecode');
+      });
+      final Completer<Object> errorCompleter = Completer<Object>();
+      final ImageStreamListener listener = ImageStreamListener(
+        (ImageInfo image, bool synchronousCall) {
+          fail('intrinsic pixel limit must fail before target downscaling');
+        },
+        onError: (Object error, StackTrace? stackTrace) {
+          if (!errorCompleter.isCompleted) {
+            errorCompleter.complete(error);
+          }
+        },
+      );
+
+      completer.addListener(listener);
+      final Object error = await errorCompleter.future.timeout(
+        const Duration(seconds: 5),
+      );
+      completer.removeListener(listener);
+
+      expect(error, isA<PixaFailure>());
+      final PixaFailure failure = error as PixaFailure;
+      expect(failure.stage, PixaStage.decode);
+      expect(
+        failure.safeMessage,
+        contains('decoded pixel count exceeds limit'),
+      );
+    },
+  );
+
   test(
     'engine-backed WBMP can explicitly use runtime display decoding',
     () async {
@@ -2339,6 +2716,49 @@ Future<void> _waitForCompletionGateIdle() async {
   throw StateError('Pixa completion gate did not become idle: $snapshot');
 }
 
+Future<ui.TargetImageSize> _captureEngineTarget({
+  required String id,
+  required PixaTargetSize target,
+  required BoxFit? fit,
+  required int intrinsicWidth,
+  required int intrinsicHeight,
+}) async {
+  final PixaProvider provider = PixaProvider(
+    request: PixaRequest(
+      source: PixaSource.custom('fit-target-$id', () async => _minimalGif()),
+      targetSize: target,
+      fit: fit,
+      cachePolicy: const PixaCachePolicy.noStore(),
+    ),
+  );
+  ui.TargetImageSize? captured;
+  final ImageStreamCompleter completer = provider.loadImage(provider, (
+    ui.ImmutableBuffer buffer, {
+    ui.TargetImageSizeCallback? getTargetSize,
+  }) async {
+    captured = getTargetSize!(intrinsicWidth, intrinsicHeight);
+    throw StateError('captured codec target');
+  });
+  final Completer<Object> errorCompleter = Completer<Object>();
+  final ImageStreamListener listener = ImageStreamListener(
+    (ImageInfo image, bool synchronousCall) {
+      fail('target capture should not produce an image');
+    },
+    onError: (Object error, StackTrace? stackTrace) {
+      if (!errorCompleter.isCompleted) {
+        errorCompleter.complete(error);
+      }
+    },
+  );
+  completer.addListener(listener);
+  final Object error = await errorCompleter.future.timeout(
+    const Duration(seconds: 5),
+  );
+  completer.removeListener(listener);
+  expect(error, isA<StateError>());
+  return captured ?? (throw StateError('engine did not request a target size'));
+}
+
 Uint8List _minimalGif() {
   return Uint8List.fromList(<int>[
     0x47,
@@ -2481,6 +2901,10 @@ Uint8List _farbfeldBytes() {
 
 Uint8List _wbmpBytes() {
   return Uint8List.fromList(<int>[0, 0, 1, 1, 0x80]);
+}
+
+Uint8List _wbmp2x4Bytes() {
+  return Uint8List.fromList(<int>[0, 0, 2, 4, 0x00, 0x40, 0x80, 0xc0]);
 }
 
 Uint8List _xbmBytes() {

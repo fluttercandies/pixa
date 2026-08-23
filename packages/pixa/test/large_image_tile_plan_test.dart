@@ -82,6 +82,7 @@ void main() {
 
     expect(tileRequest.encodedCacheKey, base.encodedCacheKey);
     expect(tileRequest.cacheKey, isNot(base.cacheKey));
+    expect(tileRequest.fit, BoxFit.fill);
     expect(tileRequest.processors, <String>[
       'tile(x=0,y=0,width=512,height=512,'
           'decodedWidth=512,decodedHeight=512,filter=triangle)',
