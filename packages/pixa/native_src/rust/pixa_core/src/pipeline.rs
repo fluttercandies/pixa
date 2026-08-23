@@ -669,7 +669,7 @@ fn load_unprocessed_image_once(
         );
     }
     if allow_storage && request.cache_mode.write_memory() {
-        memory_cache()
+        let stored = memory_cache()
             .lock()
             .map_err(|_| RuntimeError::new("memory_cache", true, "memory cache lock poisoned"))?
             .put_with_http_metadata(
@@ -679,10 +679,12 @@ fn load_unprocessed_image_once(
                 effective_ttl_ms,
                 disk_metadata.clone(),
             );
-        emit_progress(
+        emit_memory_cache_write_progress(
             progress_sink,
-            RuntimeProgressEvent::new(RuntimeProgressStage::CacheWrite, "cache.memory.write")
-                .with_bytes(fetched.bytes.len(), Some(fetched.bytes.len())),
+            stored,
+            "cache.memory.write",
+            "cache.memory.skippedOversized",
+            fetched.bytes.len(),
         );
     }
     if allow_storage {
@@ -904,7 +906,7 @@ fn load_processed_image_once(
     }
     if origin.cacheable && request.cache_mode.write_memory() {
         ensure_not_cancelled(cancel_token)?;
-        memory_cache()
+        let stored = memory_cache()
             .lock()
             .map_err(|_| RuntimeError::new("memory_cache", true, "memory cache lock poisoned"))?
             .put_processed_with_http_metadata(
@@ -914,13 +916,12 @@ fn load_processed_image_once(
                 origin.cache_ttl_ms,
                 origin.http_cache_metadata.clone(),
             );
-        emit_progress(
+        emit_memory_cache_write_progress(
             progress_sink,
-            RuntimeProgressEvent::new(
-                RuntimeProgressStage::CacheWrite,
-                "cache.processed.memory.write",
-            )
-            .with_bytes(processed.len(), Some(processed.len())),
+            stored,
+            "cache.processed.memory.write",
+            "cache.processed.memory.skippedOversized",
+            processed.len(),
         );
     }
 
@@ -2125,7 +2126,7 @@ fn maybe_write_prepared_final_memory_cache(
     {
         return Ok(());
     }
-    memory_cache()
+    let stored = memory_cache()
         .lock()
         .map_err(|_| RuntimeError::new("memory_cache", true, "memory cache lock poisoned"))?
         .put_processed_with_http_metadata(
@@ -2135,15 +2136,31 @@ fn maybe_write_prepared_final_memory_cache(
             ttl_ms,
             http.cloned(),
         );
+    emit_memory_cache_write_progress(
+        progress_sink,
+        stored,
+        "cache.decoder.memory.write",
+        "cache.decoder.memory.skippedOversized",
+        prepared.bytes.len(),
+    );
+    Ok(())
+}
+
+fn emit_memory_cache_write_progress(
+    progress_sink: Option<&dyn RuntimeProgressSink>,
+    stored: bool,
+    write_event: &'static str,
+    skipped_event: &'static str,
+    byte_len: usize,
+) {
     emit_progress(
         progress_sink,
         RuntimeProgressEvent::new(
             RuntimeProgressStage::CacheWrite,
-            "cache.decoder.memory.write",
+            if stored { write_event } else { skipped_event },
         )
-        .with_bytes(prepared.bytes.len(), Some(prepared.bytes.len())),
+        .with_bytes(byte_len, Some(byte_len)),
     );
-    Ok(())
 }
 
 fn has_distinct_final_cache_key(request: &RuntimeRequest) -> bool {
@@ -5775,6 +5792,21 @@ mod tests {
                 .expect("progress events lock should not be poisoned")
                 .push(event);
         }
+    }
+
+    #[test]
+    fn oversized_memory_write_emits_skip_instead_of_write() {
+        let sink = CapturingProgressSink::default();
+
+        emit_memory_cache_write_progress(
+            Some(&sink),
+            false,
+            "cache.memory.write",
+            "cache.memory.skippedOversized",
+            5,
+        );
+
+        assert_eq!(sink.names(), vec!["cache.memory.skippedOversized"]);
     }
 
     struct CancelOnNamedProgressSink {

@@ -100,7 +100,13 @@ impl MemoryCache {
     }
 
     /// Writes one entry.
-    pub fn put(&mut self, namespace: &str, key: String, bytes: SharedBytes, ttl_ms: Option<i64>) {
+    pub fn put(
+        &mut self,
+        namespace: &str,
+        key: String,
+        bytes: SharedBytes,
+        ttl_ms: Option<i64>,
+    ) -> bool {
         self.put_with_kind(
             namespace,
             key,
@@ -108,7 +114,7 @@ impl MemoryCache {
             ttl_ms,
             MemoryEntryKind::Encoded,
             None,
-        );
+        )
     }
 
     pub(crate) fn put_with_http_metadata(
@@ -118,7 +124,7 @@ impl MemoryCache {
         bytes: SharedBytes,
         ttl_ms: Option<i64>,
         http: Option<DiskCacheHttpMetadata>,
-    ) {
+    ) -> bool {
         self.put_with_kind(
             namespace,
             key,
@@ -126,7 +132,7 @@ impl MemoryCache {
             ttl_ms,
             MemoryEntryKind::Encoded,
             http,
-        );
+        )
     }
 
     /// Writes one processed variant entry.
@@ -136,7 +142,7 @@ impl MemoryCache {
         key: String,
         bytes: SharedBytes,
         ttl_ms: Option<i64>,
-    ) {
+    ) -> bool {
         self.put_with_kind(
             namespace,
             key,
@@ -144,7 +150,7 @@ impl MemoryCache {
             ttl_ms,
             MemoryEntryKind::Processed,
             None,
-        );
+        )
     }
 
     pub(crate) fn put_processed_with_http_metadata(
@@ -154,7 +160,7 @@ impl MemoryCache {
         bytes: SharedBytes,
         ttl_ms: Option<i64>,
         http: Option<DiskCacheHttpMetadata>,
-    ) {
+    ) -> bool {
         self.put_with_kind(
             namespace,
             key,
@@ -162,7 +168,7 @@ impl MemoryCache {
             ttl_ms,
             MemoryEntryKind::Processed,
             http,
-        );
+        )
     }
 
     fn put_with_kind(
@@ -173,11 +179,11 @@ impl MemoryCache {
         ttl_ms: Option<i64>,
         kind: MemoryEntryKind,
         http: Option<DiskCacheHttpMetadata>,
-    ) {
-        if bytes.len() > self.max_bytes {
-            return;
-        }
+    ) -> bool {
         self.remove_entry(&key, false);
+        if bytes.len() > self.max_bytes {
+            return false;
+        }
         self.current_bytes += bytes.len();
         if kind == MemoryEntryKind::Processed {
             self.processed_entries += 1;
@@ -196,6 +202,7 @@ impl MemoryCache {
             },
         );
         self.trim();
+        true
     }
 
     /// Pins an existing entry so memory-pressure trim keeps it resident.
@@ -1212,6 +1219,23 @@ mod tests {
         assert!(cache.get("same").is_none());
         assert_eq!(cache.get_processed("same").as_deref(), Some(&[5, 6][..]));
         assert_eq!(cache.stats().misses, 2);
+    }
+
+    #[test]
+    fn oversized_same_key_replacement_removes_stale_memory_entry() {
+        let mut cache = MemoryCache::new(4);
+        assert!(cache.put("default", "same".to_string(), vec![1, 2, 3, 4].into(), None,));
+
+        assert!(!cache.put(
+            "default",
+            "same".to_string(),
+            vec![5, 6, 7, 8, 9].into(),
+            None,
+        ));
+
+        assert!(cache.get("same").is_none());
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.stats().bytes, 0);
     }
 
     #[test]
