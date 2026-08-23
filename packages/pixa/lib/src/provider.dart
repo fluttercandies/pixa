@@ -418,11 +418,14 @@ final class PixaProvider extends ImageProvider<PixaProvider> {
     assert(key == this);
     await Pixa.ensureConfigured();
     final PixaPipeline pipeline = Pixa.pipeline;
+    final PixaDecodedProgressListener? progressListener = key._progressListener;
     final PixaPipelineHandle handle = pipeline.startLoad(
       key.request,
-      onProgress: (PixaProgress progress) {
-        pixaDecodedProgressRegistry.emit(key._progressIdentity, progress);
-      },
+      onProgress: progressListener == null
+          ? null
+          : (PixaProgress progress) {
+              pixaDecodedProgressRegistry.emit(key._progressIdentity, progress);
+            },
     );
     ticket.attach(handle);
     final PixaPipelineLoad load = await handle.future;

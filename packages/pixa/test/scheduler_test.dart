@@ -10,6 +10,100 @@ import 'package:pixa/src/runtime/runtime_disk_cache.dart';
 import 'package:pixa/src/runtime/runtime_memory_cache.dart';
 
 void main() {
+  test(
+    'pipeline does not drain runtime progress without listeners or observers',
+    () async {
+      final PixaPipeline pipeline = PixaPipeline(cacheRootPath: '');
+      final int before = pipeline.schedulerStats().runtimeProgressEvents;
+
+      final PixaPipelineLoad load = await pipeline.load(
+        PixaRequest.bytes(
+          _minimalGif(),
+          cachePolicy: const PixaCachePolicy.noStore(),
+        ),
+      );
+      load.dispose();
+
+      expect(pipeline.schedulerStats().runtimeProgressEvents, before);
+    },
+  );
+
+  test(
+    'pipeline preserves runtime progress for configured observers',
+    () async {
+      final List<PixaEvent> events = <PixaEvent>[];
+      final PixaPipeline pipeline = PixaPipeline(
+        cacheRootPath: '',
+        observers: <PixaObserver>[PixaCallbackObserver(events.add)],
+      );
+
+      final PixaPipelineLoad load = await pipeline.load(
+        PixaRequest.bytes(
+          _minimalGif(),
+          cachePolicy: const PixaCachePolicy.noStore(),
+        ),
+      );
+      load.dispose();
+
+      expect(pipeline.schedulerStats().runtimeProgressEvents, isPositive);
+      expect(events.any((PixaEvent event) => event.progress != null), isTrue);
+    },
+  );
+
+  test(
+    'late coalesced progress listener drains the existing runtime session',
+    () async {
+      final Uint8List bytes = _minimalGif();
+      final HttpServer server = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() => server.close(force: true));
+      final Completer<void> requestStarted = Completer<void>();
+      unawaited(
+        server.forEach((HttpRequest request) async {
+          if (!requestStarted.isCompleted) {
+            requestStarted.complete();
+          }
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType('image', 'gif')
+            ..headers.contentLength = bytes.length
+            ..add(bytes.sublist(0, 3));
+          await request.response.flush();
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          request.response.add(bytes.sublist(3));
+          await request.response.close();
+        }),
+      );
+      final PixaPipeline pipeline = PixaPipeline(
+        cacheRootPath: '',
+        maxConcurrentRuntimeLoads: 1,
+      );
+      final PixaRequest request = PixaRequest.network(
+        'http://${InternetAddress.loopbackIPv4.address}:${server.port}/image.gif',
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+      final PixaPipelineHandle first = pipeline.startLoad(request);
+      await requestStarted.future.timeout(const Duration(seconds: 5));
+      final List<PixaProgress> progress = <PixaProgress>[];
+      final PixaPipelineHandle second = pipeline.startLoad(
+        request,
+        onProgress: progress.add,
+      );
+
+      final List<PixaPipelineLoad> loads = await Future.wait<PixaPipelineLoad>(
+        <Future<PixaPipelineLoad>>[first.future, second.future],
+      );
+      for (final PixaPipelineLoad load in loads) {
+        load.dispose();
+      }
+
+      expect(pipeline.schedulerStats().totalCoalesced, 1);
+      expect(progress, isNotEmpty);
+    },
+  );
+
   test('pipeline preserves inferred MIME type for runtime bytes', () async {
     final PixaPipeline pipeline = PixaPipeline(cacheRootPath: '');
 

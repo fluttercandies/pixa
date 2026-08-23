@@ -21,6 +21,57 @@ const PixaVersionConstraint _compatiblePixa1 = PixaVersionConstraint(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test(
+    'PixaProvider without progress callback avoids runtime progress drain',
+    () async {
+      final Directory cacheRoot = await Directory.systemTemp.createTemp(
+        'pixa-provider-no-progress-',
+      );
+      addTearDown(() => cacheRoot.delete(recursive: true));
+      await Pixa.configure(PixaConfig(cacheRootPath: cacheRoot.path));
+      final int before = Pixa.pipeline.schedulerStats().runtimeProgressEvents;
+      final PixaProvider provider = PixaProvider(
+        request: PixaRequest.bytes(
+          _minimalGif(),
+          cachePolicy: const PixaCachePolicy.noStore(),
+        ),
+      );
+      final ImageStreamCompleter completer = provider.loadImage(provider, (
+        ui.ImmutableBuffer buffer, {
+        ui.TargetImageSizeCallback? getTargetSize,
+      }) async {
+        return ui.instantiateImageCodec(_minimalGif());
+      });
+      final Completer<ImageInfo> imageCompleter = Completer<ImageInfo>();
+      final Completer<Object> errorCompleter = Completer<Object>();
+      final ImageStreamListener listener = ImageStreamListener(
+        (ImageInfo image, bool synchronousCall) {
+          if (!imageCompleter.isCompleted) {
+            imageCompleter.complete(image);
+          }
+        },
+        onError: (Object error, StackTrace? stackTrace) {
+          if (!errorCompleter.isCompleted) {
+            errorCompleter.complete(error);
+          }
+        },
+      );
+
+      completer.addListener(listener);
+      final Object result = await Future.any<Object>(<Future<Object>>[
+        imageCompleter.future,
+        errorCompleter.future,
+      ]).timeout(const Duration(seconds: 5));
+      completer.removeListener(listener);
+      if (result is ImageInfo) {
+        result.dispose();
+      }
+
+      expect(result, isA<ImageInfo>());
+      expect(Pixa.pipeline.schedulerStats().runtimeProgressEvents, before);
+    },
+  );
+
   test('PixaProvider rejects decoded image bomb dimensions', () async {
     final Directory cacheRoot = await Directory.systemTemp.createTemp(
       'pixa-provider-test-',

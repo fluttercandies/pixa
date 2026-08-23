@@ -1162,6 +1162,9 @@ final class PixaPipeline {
     _InflightRuntimeLoad inflight,
     PixaRuntimeProgressSession progressSession,
   ) {
+    if (!_hasRuntimeProgressConsumers(inflight)) {
+      return;
+    }
     final PixaRuntimeProgressDrain drain = progressSession.drain();
     if (drain.droppedEvents > 0) {
       _runtimeProgressEventsDropped += drain.droppedEvents;
@@ -1210,6 +1213,16 @@ final class PixaPipeline {
         );
       }
     }
+  }
+
+  bool _hasRuntimeProgressConsumers(_InflightRuntimeLoad inflight) {
+    if (observers.isNotEmpty) {
+      return true;
+    }
+    return inflight.listeners.any(
+      (_PipelineListener listener) =>
+          !listener.isCompleted && listener.onProgress != null,
+    );
   }
 
   PixaProgressivePreview? _progressivePreviewFor(
