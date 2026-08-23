@@ -859,6 +859,7 @@ fn load_processed_image_once(
         RuntimeProgressEvent::new(RuntimeProgressStage::Process, "process.start")
             .with_bytes(origin.bytes.len(), Some(origin.bytes.len())),
     );
+    ensure_not_cancelled(cancel_token)?;
     let processed = apply_processor_chain_for_request(
         request,
         &origin.bytes,
@@ -866,17 +867,21 @@ fn load_processed_image_once(
         cancel_token,
         progress_sink,
     )?;
+    ensure_not_cancelled(cancel_token)?;
     validate_decodable_image(processed.as_ref(), request, progress_sink)?;
+    ensure_not_cancelled(cancel_token)?;
     emit_progress(
         progress_sink,
         RuntimeProgressEvent::new(RuntimeProgressStage::Process, "process.complete")
             .with_bytes(processed.len(), Some(processed.len())),
     );
+    ensure_not_cancelled(cancel_token)?;
 
     let allow_disk = origin.cacheable
         && request.cache_mode.write_disk()
         && should_store_disk_metadata_on_disk(request, origin.http_cache_metadata.as_ref());
     if allow_disk {
+        ensure_not_cancelled(cancel_token)?;
         disk.write_with_http_metadata(
             &request.namespace,
             &request.cache_key,
@@ -898,6 +903,7 @@ fn load_processed_image_once(
         );
     }
     if origin.cacheable && request.cache_mode.write_memory() {
+        ensure_not_cancelled(cancel_token)?;
         memory_cache()
             .lock()
             .map_err(|_| RuntimeError::new("memory_cache", true, "memory cache lock poisoned"))?
@@ -918,6 +924,7 @@ fn load_processed_image_once(
         );
     }
 
+    ensure_not_cancelled(cancel_token)?;
     Ok(LoadOutcome {
         bytes: processed,
         cache_status: if allow_disk {
@@ -3391,9 +3398,12 @@ fn apply_processor_chain(
     bytes: &[u8],
     processors: &[RuntimeProcessor],
     limits: &RuntimeLimits,
+    cancel_token: Option<&RuntimeCancelToken>,
 ) -> RuntimeResult<Vec<u8>> {
+    ensure_not_cancelled(cancel_token)?;
     let image = decode_processor_input(bytes, limits)?;
-    apply_processor_chain_to_image(image, processors, limits)
+    ensure_not_cancelled(cancel_token)?;
+    apply_processor_chain_to_image(image, processors, limits, cancel_token)
 }
 
 fn apply_processor_chain_for_request(
@@ -3403,23 +3413,28 @@ fn apply_processor_chain_for_request(
     cancel_token: Option<&RuntimeCancelToken>,
     progress_sink: Option<&dyn RuntimeProgressSink>,
 ) -> RuntimeResult<SharedBytes> {
+    ensure_not_cancelled(cancel_token)?;
     if let Some(tile) = single_tile_processor(processors) {
         validate_processor_target_dimensions(
             tile.decoded_width,
             tile.decoded_height,
             &request.limits,
         )?;
-        if let Some(processed) =
-            try_apply_runtime_plugin_tile_processor(request, bytes.as_ref(), tile, progress_sink)?
-        {
+        ensure_not_cancelled(cancel_token)?;
+        let plugin_processed =
+            try_apply_runtime_plugin_tile_processor(request, bytes.as_ref(), tile, progress_sink)?;
+        ensure_not_cancelled(cancel_token)?;
+        if let Some(processed) = plugin_processed {
             return Ok(processed);
         }
-        if let Some(processed) = try_apply_encoded_region_tile_processor(
+        let region_processed = try_apply_encoded_region_tile_processor(
             bytes.as_ref(),
             tile,
             &request.limits,
             progress_sink,
-        )? {
+        )?;
+        ensure_not_cancelled(cancel_token)?;
+        if let Some(processed) = region_processed {
             return Ok(shared_bytes(processed));
         }
         validate_tile_full_decode_fallback_budget(bytes.as_ref(), &request.limits)?;
@@ -3433,10 +3448,15 @@ fn apply_processor_chain_for_request(
         )?;
         ensure_not_cancelled(cancel_token)?;
         let image = apply_tile_processor(&input.image, tile)?;
+        ensure_not_cancelled(cancel_token)?;
         validate_processor_dimensions(&image, &request.limits)?;
-        return encode_processor_output(image, &request.limits).map(shared_bytes);
+        ensure_not_cancelled(cancel_token)?;
+        let processed = encode_processor_output(image, &request.limits)?;
+        ensure_not_cancelled(cancel_token)?;
+        return Ok(shared_bytes(processed));
     }
-    apply_processor_chain(bytes.as_ref(), processors, &request.limits).map(shared_bytes)
+    apply_processor_chain(bytes.as_ref(), processors, &request.limits, cancel_token)
+        .map(shared_bytes)
 }
 
 fn decode_processor_input(
@@ -3455,11 +3475,17 @@ fn apply_processor_chain_to_image(
     mut image: image::DynamicImage,
     processors: &[RuntimeProcessor],
     limits: &RuntimeLimits,
+    cancel_token: Option<&RuntimeCancelToken>,
 ) -> RuntimeResult<Vec<u8>> {
     for processor in processors {
+        ensure_not_cancelled(cancel_token)?;
         image = apply_processor(image, processor, limits)?;
+        ensure_not_cancelled(cancel_token)?;
     }
-    encode_processor_output(image, limits)
+    ensure_not_cancelled(cancel_token)?;
+    let processed = encode_processor_output(image, limits)?;
+    ensure_not_cancelled(cancel_token)?;
+    Ok(processed)
 }
 
 fn encode_processor_output(
@@ -5357,6 +5383,44 @@ mod tests {
         }
     }
 
+    struct CancelOnNamedProgressSink {
+        cancel_id: u64,
+        cancel_name: &'static str,
+        events: Mutex<Vec<RuntimeProgressEvent>>,
+    }
+
+    impl CancelOnNamedProgressSink {
+        fn new(cancel_id: u64, cancel_name: &'static str) -> Self {
+            Self {
+                cancel_id,
+                cancel_name,
+                events: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn names(&self) -> Vec<String> {
+            self.events
+                .lock()
+                .expect("progress events lock should not be poisoned")
+                .iter()
+                .map(|event| event.name.clone())
+                .collect()
+        }
+    }
+
+    impl RuntimeProgressSink for CancelOnNamedProgressSink {
+        fn emit(&self, event: RuntimeProgressEvent) {
+            let cancel = event.name == self.cancel_name;
+            self.events
+                .lock()
+                .expect("progress events lock should not be poisoned")
+                .push(event);
+            if cancel {
+                cancel_token(self.cancel_id).expect("process-start cancellation should succeed");
+            }
+        }
+    }
+
     struct ReplacingFileProgressSink {
         path: std::path::PathBuf,
         replacement: Vec<u8>,
@@ -6510,6 +6574,82 @@ mod tests {
 
         assert_eq!(error.stage, "cancel");
         assert_eq!(request_count, 1);
+    }
+
+    #[test]
+    fn processor_chain_honors_cancellation_triggered_by_process_start() {
+        let root = temp_cache_root("processor-cancel-start");
+        let mut request = bytes_request(RuntimeLimits::default());
+        request.cache_mode = CacheMode::NetworkOnly;
+        request.cache_key = "ca11000000000001".to_string();
+        request.encoded_cache_key = "ca11000000000002".to_string();
+        request.processors = vec!["resize(width=1,height=1,mode=exact,filter=nearest)".to_string()];
+        let image = minimal_png(2, 2);
+        let cancel_id = create_cancel_token().unwrap();
+        let cancel_handle = cancel_token_handle(cancel_id).unwrap();
+        let sink = CancelOnNamedProgressSink::new(cancel_id, "process.start");
+
+        let result = load_image_with_cancel_and_progress(
+            &root,
+            request.clone(),
+            Some(&image),
+            cancel_handle,
+            Some(&sink),
+        );
+        free_cancel_token(cancel_id).unwrap();
+
+        let error = result.expect_err("process-start cancellation must stop processing");
+        let names = sink.names();
+        assert_eq!(error.stage, "cancel");
+        assert!(names.iter().any(|name| name == "process.start"));
+        assert!(!names.iter().any(|name| name == "process.complete"));
+        assert!(!memory_remove(&request.cache_key).unwrap());
+        memory_remove(&request.encoded_cache_key).unwrap();
+        assert!(matches!(
+            DiskCache::new(&root)
+                .read_entry(&request.namespace, &request.cache_key)
+                .unwrap(),
+            DiskCacheRead::Miss
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn processed_load_does_not_return_success_after_process_complete_cancellation() {
+        let root = temp_cache_root("processor-cancel-complete");
+        let mut request = bytes_request(RuntimeLimits::default());
+        request.cache_mode = CacheMode::NetworkOnly;
+        request.cache_key = "ca12000000000001".to_string();
+        request.encoded_cache_key = "ca12000000000002".to_string();
+        request.processors = vec!["resize(width=1,height=1,mode=exact,filter=nearest)".to_string()];
+        let image = minimal_png(2, 2);
+        let cancel_id = create_cancel_token().unwrap();
+        let cancel_handle = cancel_token_handle(cancel_id).unwrap();
+        let sink = CancelOnNamedProgressSink::new(cancel_id, "process.complete");
+
+        let result = load_image_with_cancel_and_progress(
+            &root,
+            request.clone(),
+            Some(&image),
+            cancel_handle,
+            Some(&sink),
+        );
+        free_cancel_token(cancel_id).unwrap();
+
+        let error = result.expect_err("process-complete cancellation must prevent success");
+        let names = sink.names();
+        assert_eq!(error.stage, "cancel");
+        assert!(names.iter().any(|name| name == "process.complete"));
+        assert!(!names.iter().any(|name| name == "request.complete"));
+        assert!(!memory_remove(&request.cache_key).unwrap());
+        memory_remove(&request.encoded_cache_key).unwrap();
+        assert!(matches!(
+            DiskCache::new(&root)
+                .read_entry(&request.namespace, &request.cache_key)
+                .unwrap(),
+            DiskCacheRead::Miss
+        ));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
