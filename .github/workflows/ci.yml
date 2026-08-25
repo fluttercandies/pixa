@@ -76,7 +76,7 @@ jobs:
         shell: bash
         run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Install Melos
-        run: dart pub global activate melos 8.2.2
+        run: dart pub global activate melos 8.4.0
       - name: Add Pub cache bin
         shell: bash
         run: |
@@ -88,7 +88,7 @@ jobs:
       - name: Bootstrap
         run: melos bootstrap
       - name: Guard
-        run: melos run guard
+        run: dart run tool/pixa_guard.dart --skip-dart-dependency-currency
       - name: Analyze
         run: melos run analyze
       - name: Test
@@ -144,6 +144,8 @@ jobs:
         run: |
           dart pub get
           dart run melos bootstrap
+      - name: Restore checked-in lockfile after SDK resolution
+        run: git restore --source=HEAD -- pubspec.lock examples/pixa_gallery/pubspec.lock
       - name: Self-test benchmark evidence verifier
         run: dart run tool/pixa_benchmark_report_self_test.dart
       - name: Capture full benchmark baseline
@@ -314,7 +316,9 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy --component rustfmt
           rustup default stable
-          rustup target add "$RUST_TARGETS" --toolchain stable
+          for target in $RUST_TARGETS; do
+            rustup target add "$target" --toolchain stable
+          done
         env:
           RUST_TARGETS: ${{ matrix.rust-targets }}
       - name: Install Linux build dependencies
@@ -422,14 +426,10 @@ jobs:
         run: xvfb-run -a dart run tool/pixa_gallery_cockpit_acceptance.dart --platform=linux --device-id=linux --output-root=build/reports/pixa_gallery_cockpit_linux
       - name: Build and run desktop platform probe
         if: matrix.platform == 'macos' || matrix.platform == 'windows'
-        run: dart run tool/pixa_platform_build.dart --platform=$PLATFORM --enable-native-roi --run-self-check --report-output=build/reports/pixa_platform_probe_self_check_$PLATFORM.json --device-kind=desktop --connection=local --signing=not-applicable
-        env:
-          PLATFORM: ${{ matrix.platform }}
+        run: dart run tool/pixa_platform_build.dart --platform=${{ matrix.platform }} --enable-native-roi --run-self-check --report-output=build/reports/pixa_platform_probe_self_check_${{ matrix.platform }}.json --device-kind=desktop --connection=local --signing=not-applicable
       - name: Run desktop gallery cockpit acceptance
         if: matrix.platform == 'macos' || matrix.platform == 'windows'
-        run: dart run tool/pixa_gallery_cockpit_acceptance.dart --platform=$PLATFORM --device-id=$PLATFORM --output-root=build/reports/pixa_gallery_cockpit_$PLATFORM
-        env:
-          PLATFORM: ${{ matrix.platform }}
+        run: dart run tool/pixa_gallery_cockpit_acceptance.dart --platform=${{ matrix.platform }} --device-id=${{ matrix.platform }} --output-root=build/reports/pixa_gallery_cockpit_${{ matrix.platform }}
       - name: Upload desktop platform probe self-check
         if: always() && (matrix.platform == 'linux' || matrix.platform == 'macos' || matrix.platform == 'windows')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

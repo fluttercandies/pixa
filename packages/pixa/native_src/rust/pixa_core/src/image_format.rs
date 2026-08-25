@@ -973,11 +973,11 @@ fn extend_big_endian_u16(
     bytes: &[u8],
     stage: &'static str,
 ) -> RuntimeResult<()> {
-    let mut chunks = bytes.chunks_exact(2);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    for chunk in chunks {
         output.push(u16::from_be_bytes([chunk[0], chunk[1]]));
     }
-    if !chunks.remainder().is_empty() {
+    if !remainder.is_empty() {
         return Err(RuntimeError::new(
             stage,
             false,

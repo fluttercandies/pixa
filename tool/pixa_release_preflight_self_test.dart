@@ -328,6 +328,30 @@ void _pinsCiActionsAndTracksRustStable() {
     workflow.contains('GIT_SHA: \${{ github.sha }}'),
     'CI must bind GIT_SHA to the current commit',
   );
+  _expect(
+    workflow.contains(r'for target in $RUST_TARGETS'),
+    'CI must add each Rust target separately',
+  );
+  _expect(
+    !workflow.contains(r'rustup target add "$RUST_TARGETS"'),
+    'CI must not pass the complete Rust target list as one target',
+  );
+  _expect(
+    workflow.contains('--platform=\${{ matrix.platform }}'),
+    'desktop platform build must use the matrix platform expression',
+  );
+  _expect(
+    !workflow.contains('--platform=\$PLATFORM'),
+    'desktop platform build must not rely on shell-specific PLATFORM syntax',
+  );
+  _expect(
+    workflow.contains('git restore --source=HEAD -- pubspec.lock'),
+    'benchmark CI must restore the checked-in lockfile after SDK resolution',
+  );
+  _expect(
+    workflow.contains('examples/pixa_gallery/pubspec.lock'),
+    'benchmark CI must restore the gallery lockfile after workspace resolution',
+  );
   for (final String benchmarkToken in <String>[
     'benchmark-evidence:',
     '--capture-only',
