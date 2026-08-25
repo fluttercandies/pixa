@@ -298,18 +298,40 @@ final class PixaRuntimeProgressSession {
   PixaRuntimeProgressSession._(this.id);
 
   /// Creates a runtime progress session.
-  factory PixaRuntimeProgressSession.create() {
-    final int id = _progressSessionCreate();
+  factory PixaRuntimeProgressSession.create({bool enabled = true}) {
+    final int id = _progressSessionCreateWithEnabled(enabled ? 1 : 0);
     if (id == 0) {
       throw StateError('Failed to create runtime progress session.');
     }
-    return PixaRuntimeProgressSession._(id);
+    final PixaRuntimeProgressSession session = PixaRuntimeProgressSession._(id);
+    session._enabled = enabled;
+    return session;
   }
 
   /// runtime session id.
   final int id;
 
   bool _isDisposed = false;
+  bool? _enabled;
+
+  /// Enables or disables native progress production for this session.
+  ///
+  /// Keeping the session allocated lets a late coalesced listener opt in
+  /// without changing the runtime load ABI, while disabled sessions avoid
+  /// serializing progress events when no Dart consumer exists.
+  void setEnabled(bool enabled) {
+    if (_isDisposed) {
+      return;
+    }
+    if (_enabled == enabled) {
+      return;
+    }
+    final int result = _progressSessionSetEnabled(id, enabled ? 1 : 0);
+    if (result != 0) {
+      throw StateError('Failed to update runtime progress session.');
+    }
+    _enabled = enabled;
+  }
 
   /// Drains pending runtime events.
   PixaRuntimeProgressDrain drain() {
@@ -809,11 +831,7 @@ T _withUtf8<T>(
   T Function(Pointer<Uint8>, int) operation, {
   _RuntimeInputCopyCounter? copyCounter,
 }) {
-  return _withBytes(
-    Uint8List.fromList(utf8.encode(value)),
-    operation,
-    copyCounter: copyCounter,
-  );
+  return _withBytes(utf8.encode(value), operation, copyCounter: copyCounter);
 }
 
 T _withBytes<T>(
@@ -935,12 +953,19 @@ external Pointer<Void> _decodeRgbaFromOwnedBuffer(
 )
 external void _ownedBufferFree(Pointer<Void> handle);
 
-@Native<Uint64 Function()>(
+@Native<Uint64 Function(Uint8)>(
   assetId: 'package:pixa/pixa_runtime',
-  symbol: 'pixa_progress_session_create',
+  symbol: 'pixa_progress_session_create_with_enabled',
   isLeaf: false,
 )
-external int _progressSessionCreate();
+external int _progressSessionCreateWithEnabled(int enabled);
+
+@Native<Int32 Function(Uint64, Uint8)>(
+  assetId: 'package:pixa/pixa_runtime',
+  symbol: 'pixa_progress_session_set_enabled',
+  isLeaf: false,
+)
+external int _progressSessionSetEnabled(int sessionId, int enabled);
 
 @Native<Pointer<Uint8> Function(Uint64, Pointer<UintPtr>)>(
   assetId: 'package:pixa/pixa_runtime',

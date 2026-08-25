@@ -110,6 +110,9 @@ final class PixaPipeline {
   final Map<String, int> _activePlatformCalls = <String, int>{};
   final Map<String, ListQueue<Completer<void>>> _queuedPlatformCalls =
       <String, ListQueue<Completer<void>>>{};
+  final Set<_InflightRuntimeLoad> _runtimeProgressInflights =
+      <_InflightRuntimeLoad>{};
+  Timer? _runtimeProgressTimer;
 
   /// Loads encoded image bytes through Rust.
   Future<PixaPipelineLoad> load(PixaRequest request) {
@@ -140,6 +143,7 @@ final class PixaPipeline {
       _totalCoalesced++;
       existing.listeners.add(listener);
       listener.inflight = existing;
+      _syncRuntimeProgressTimer(existing);
       _registerPromotionAlias(existing, promotionAlias);
       _promoteQueuedInflight(existing, request);
       _emit(
@@ -1126,15 +1130,15 @@ final class PixaPipeline {
     final String cacheRootPath = this.cacheRootPath;
     final PixaRuntimeCancelToken cancelToken = PixaRuntimeCancelToken.create();
     final PixaRuntimeProgressSession progressSession =
-        PixaRuntimeProgressSession.create();
-    Timer? progressTimer;
+        PixaRuntimeProgressSession.create(
+          enabled: _hasRuntimeProgressConsumers(inflight),
+        );
     inflight.runtimeCancelToken = cancelToken;
+    inflight.runtimeProgressSession = progressSession;
+    _syncRuntimeProgressTimer(inflight);
     try {
       final int cancelTokenId = cancelToken.id;
       final int progressSessionId = progressSession.id;
-      progressTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
-        _drainRuntimeProgress(inflight, progressSession);
-      });
       final _RuntimeLoadIsolateJob job = _RuntimeLoadIsolateJob(
         cacheRootPath: cacheRootPath,
         requestPayload: requestPayload,
@@ -1148,8 +1152,10 @@ final class PixaPipeline {
       _drainRuntimeProgress(inflight, progressSession);
       return PixaRuntimeLoadResult.fromMessage(message);
     } finally {
-      progressTimer?.cancel();
+      _runtimeProgressInflights.remove(inflight);
+      _stopRuntimeProgressTimerIfIdle();
       _drainRuntimeProgress(inflight, progressSession);
+      inflight.runtimeProgressSession = null;
       progressSession.dispose();
       if (identical(inflight.runtimeCancelToken, cancelToken)) {
         inflight.runtimeCancelToken = null;
@@ -1225,6 +1231,49 @@ final class PixaPipeline {
     );
   }
 
+  void _syncRuntimeProgressTimer(_InflightRuntimeLoad inflight) {
+    final PixaRuntimeProgressSession? progressSession =
+        inflight.runtimeProgressSession;
+    if (progressSession == null) {
+      return;
+    }
+    final bool shouldDrain = _hasRuntimeProgressConsumers(inflight);
+    progressSession.setEnabled(shouldDrain);
+    if (shouldDrain) {
+      _runtimeProgressInflights.add(inflight);
+      _runtimeProgressTimer ??= Timer.periodic(
+        const Duration(milliseconds: 50),
+        (_) => _drainRuntimeProgressSessions(),
+      );
+    } else {
+      _runtimeProgressInflights.remove(inflight);
+      _stopRuntimeProgressTimerIfIdle();
+    }
+  }
+
+  void _drainRuntimeProgressSessions() {
+    for (final _InflightRuntimeLoad inflight in List<_InflightRuntimeLoad>.of(
+      _runtimeProgressInflights,
+    )) {
+      final PixaRuntimeProgressSession? progressSession =
+          inflight.runtimeProgressSession;
+      if (progressSession == null || !_hasRuntimeProgressConsumers(inflight)) {
+        _runtimeProgressInflights.remove(inflight);
+        continue;
+      }
+      _drainRuntimeProgress(inflight, progressSession);
+    }
+    _stopRuntimeProgressTimerIfIdle();
+  }
+
+  void _stopRuntimeProgressTimerIfIdle() {
+    if (_runtimeProgressInflights.isNotEmpty) {
+      return;
+    }
+    _runtimeProgressTimer?.cancel();
+    _runtimeProgressTimer = null;
+  }
+
   PixaProgressivePreview? _progressivePreviewFor(
     PixaRuntimeProgressEvent event,
   ) {
@@ -1272,6 +1321,7 @@ final class PixaPipeline {
       return;
     }
     inflight.listeners.remove(listener);
+    _syncRuntimeProgressTimer(inflight);
     _emit(
       PixaEvent(
         requestId: listener.requestId,
@@ -2736,6 +2786,7 @@ final class _InflightRuntimeLoad {
       <_InflightRuntimeLoadKey>{};
   PixaPriority effectivePriority;
   PixaRuntimeCancelToken? runtimeCancelToken;
+  PixaRuntimeProgressSession? runtimeProgressSession;
   PixaCacheKey? memoryPinKey;
   Completer<void>? _cancellationCompleter;
   int queueVersion = 0;

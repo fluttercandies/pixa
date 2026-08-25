@@ -23,6 +23,19 @@ final class PixaScrollDeferRegistration {
   /// Deferral state observed when the registration was created.
   final bool deferred;
   bool _isDisposed = false;
+  bool _needsDeferral = true;
+
+  /// Controls whether this image needs scroll deferral notifications.
+  ///
+  /// Resolved images remain registered so a provider replacement can reuse the
+  /// coordinator, but they do not need to participate in the hot scroll path.
+  void setNeedsDeferral(bool value) {
+    if (_isDisposed || value == _needsDeferral) {
+      return;
+    }
+    _needsDeferral = value;
+    _registry.setNeedsDeferral(position, _token, value);
+  }
 
   /// Removes this item from the shared scroll coordinator.
   void dispose() {
@@ -56,6 +69,19 @@ final class _PixaScrollCoordinatorRegistry {
     required BuildContext? Function() context,
     required ValueChanged<bool> onChanged,
   }) {
+    // Deferral is intended for large vertical feeds. Horizontal carousels are
+    // typically small, user-visible collections; deferring their unresolved
+    // images makes a swipe replace the banner with a placeholder until the
+    // gesture ends. Keep those requests active so Flutter can show them as
+    // soon as the encoded bytes and decode are ready.
+    if (position.axis != Axis.vertical) {
+      return PixaScrollDeferRegistration._(
+        position: position,
+        registry: this,
+        token: Object(),
+        deferred: false,
+      );
+    }
     final _PixaScrollCoordinator coordinator = _coordinators.putIfAbsent(
       position,
       () => _PixaScrollCoordinator(
@@ -80,6 +106,10 @@ final class _PixaScrollCoordinatorRegistry {
   void unregister(ScrollPosition position, Object token) {
     _coordinators[position]?.unregister(token);
   }
+
+  void setNeedsDeferral(ScrollPosition position, Object token, bool value) {
+    _coordinators[position]?.setNeedsDeferral(token, value);
+  }
 }
 
 final class _PixaScrollCoordinator {
@@ -94,6 +124,8 @@ final class _PixaScrollCoordinator {
       LinkedHashMap<Object, _PixaScrollEntry>();
   bool _deferred = false;
   bool _hasEvaluated = false;
+  bool _hasViewContext = false;
+  BuildContext? _viewContext;
 
   bool register({
     required Object token,
@@ -101,6 +133,10 @@ final class _PixaScrollCoordinator {
     required ValueChanged<bool> onChanged,
   }) {
     _entries[token] = _PixaScrollEntry(context: context, onChanged: onChanged);
+    final BuildContext? candidate = context();
+    if (candidate != null && View.maybeOf(candidate) != null) {
+      _viewContext = candidate;
+    }
     if (!_hasEvaluated) {
       _evaluate();
     }
@@ -117,15 +153,27 @@ final class _PixaScrollCoordinator {
     onEmpty();
   }
 
+  void setNeedsDeferral(Object token, bool value) {
+    final _PixaScrollEntry? entry = _entries[token];
+    if (entry == null || entry.needsDeferral == value) {
+      return;
+    }
+    entry.needsDeferral = value;
+    if (value && _deferred && entry.context() != null) {
+      entry.onChanged(true);
+    }
+  }
+
   void _evaluate() {
-    if (_firstActiveContext() == null) {
-      return;
-    }
-    final BuildContext context =
+    BuildContext context =
         position.context.notificationContext ?? position.context.storageContext;
-    if (View.maybeOf(context) == null) {
+    if (View.maybeOf(context) == null && _viewContext != null) {
+      context = _viewContext!;
+    }
+    if (!_hasViewContext && View.maybeOf(context) == null) {
       return;
     }
+    _hasViewContext = true;
     final bool next = position.recommendDeferredLoading(context);
     final bool changed = !_hasEvaluated || next != _deferred;
     _hasEvaluated = true;
@@ -137,26 +185,17 @@ final class _PixaScrollCoordinator {
       growable: false,
     );
     for (final _PixaScrollEntry entry in entries) {
-      if (entry.context() != null) {
+      if (entry.needsDeferral && entry.context() != null) {
         entry.onChanged(next);
       }
     }
   }
-
-  BuildContext? _firstActiveContext() {
-    for (final _PixaScrollEntry entry in _entries.values) {
-      final BuildContext? context = entry.context();
-      if (context != null) {
-        return context;
-      }
-    }
-    return null;
-  }
 }
 
 final class _PixaScrollEntry {
-  const _PixaScrollEntry({required this.context, required this.onChanged});
+  _PixaScrollEntry({required this.context, required this.onChanged});
 
   final BuildContext? Function() context;
   final ValueChanged<bool> onChanged;
+  bool needsDeferral = true;
 }

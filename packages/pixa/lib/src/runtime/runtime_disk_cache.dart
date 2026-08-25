@@ -166,7 +166,7 @@ final class PixaRuntimeDiskCache {
 }
 
 T _withUtf8<T>(String value, T Function(Pointer<Uint8>, int) operation) {
-  final Uint8List bytes = Uint8List.fromList(utf8.encode(value));
+  final Uint8List bytes = utf8.encode(value);
   return _withBytes(bytes, operation);
 }
 

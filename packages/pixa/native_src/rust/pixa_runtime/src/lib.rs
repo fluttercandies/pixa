@@ -36,7 +36,7 @@ use pixa_core::{
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::slice;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(feature = "jpeg-turbo-roi")]
 use turbojpeg_sys as _;
@@ -1475,9 +1475,8 @@ pub extern "C" fn pixa_load_with_cancel_and_progress(
         if progress_session_id == 0 {
             return load_image_with_cancel(root, request, inline_bytes, cancel_token);
         }
-        let progress_sink = ProgressSessionSink {
-            session_id: progress_session_id,
-        };
+        let progress_sink = progress_session_sink(progress_session_id)
+            .ok_or_else(|| RuntimeError::new("progress", false, "invalid progress session"))?;
         load_image_with_cancel_and_progress(
             root,
             request,
@@ -1525,9 +1524,8 @@ pub extern "C" fn pixa_load_handle_with_cancel_and_progress(
         if progress_session_id == 0 {
             return load_image_with_cancel(root, request, inline_bytes, cancel_token);
         }
-        let progress_sink = ProgressSessionSink {
-            session_id: progress_session_id,
-        };
+        let progress_sink = progress_session_sink(progress_session_id)
+            .ok_or_else(|| RuntimeError::new("progress", false, "invalid progress session"))?;
         load_image_with_cancel_and_progress(
             root,
             request,
@@ -1549,13 +1547,46 @@ pub extern "C" fn pixa_load_handle_with_cancel_and_progress(
 /// Creates a runtime progress session. Returns 0 on failure.
 #[no_mangle]
 pub extern "C" fn pixa_progress_session_create() -> u64 {
+    pixa_progress_session_create_with_enabled(1)
+}
+
+/// Creates a runtime progress session with event production configured up front.
+/// Returns 0 on failure.
+#[no_mangle]
+pub extern "C" fn pixa_progress_session_create_with_enabled(enabled: u8) -> u64 {
     let session_id = NEXT_PROGRESS_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let Ok(mut sessions) = progress_sessions().lock() else {
         return 0;
     };
-    sessions.insert(session_id, ProgressSession::default());
+    sessions.insert(session_id, ProgressSession::new(enabled != 0));
     PROGRESS_SESSIONS_CREATED.fetch_add(1, Ordering::Relaxed);
     session_id
+}
+
+/// Enables or disables progress event production for one live session.
+///
+/// A session is created before a runtime load starts so a late coalesced
+/// listener can still opt into progress. Disabling it keeps the session handle
+/// available while avoiding event encoding and queue locking when nobody is
+/// observing the load.
+#[no_mangle]
+pub extern "C" fn pixa_progress_session_set_enabled(session_id: u64, enabled: u8) -> i32 {
+    let Ok(mut sessions) = progress_sessions().lock() else {
+        return -1;
+    };
+    let Some(session) = sessions.get_mut(&session_id) else {
+        return 1;
+    };
+    session.enabled.store(enabled != 0, Ordering::Relaxed);
+    if enabled == 0 {
+        let dropped_preview_bytes = session.retained_preview_bytes;
+        session.events.clear();
+        session.retained_preview_bytes = 0;
+        if dropped_preview_bytes > 0 {
+            release_retained_preview_bytes(dropped_preview_bytes);
+        }
+    }
+    0
 }
 
 /// Drains progress events as a compact binary buffer. Caller must release the buffer.
@@ -2561,20 +2592,35 @@ pub extern "C" fn pixa_capability_bits() -> u8 {
         | ((capabilities.pixel_processors as u8) << 3)
 }
 
-#[derive(Default)]
 struct ProgressSession {
+    enabled: Arc<AtomicBool>,
     events: VecDeque<RuntimeProgressEvent>,
     dropped_events: u64,
     retained_preview_bytes: usize,
 }
 
+impl ProgressSession {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled: Arc::new(AtomicBool::new(enabled)),
+            events: VecDeque::new(),
+            dropped_events: 0,
+            retained_preview_bytes: 0,
+        }
+    }
+}
+
 struct ProgressSessionSink {
     session_id: u64,
+    enabled: Arc<AtomicBool>,
 }
 
 impl RuntimeProgressSink for ProgressSessionSink {
     fn emit(&self, event: RuntimeProgressEvent) {
-        push_progress_event(self.session_id, event);
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        push_progress_event_enabled(self.session_id, &self.enabled, event);
     }
 }
 
@@ -2582,14 +2628,33 @@ fn progress_sessions() -> &'static Mutex<BTreeMap<u64, ProgressSession>> {
     PROGRESS_SESSIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn push_progress_event(session_id: u64, mut event: RuntimeProgressEvent) {
-    PROGRESS_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
+fn progress_session_sink(session_id: u64) -> Option<ProgressSessionSink> {
+    let sessions = progress_sessions().lock().ok()?;
+    let session = sessions.get(&session_id)?;
+    Some(ProgressSessionSink {
+        session_id,
+        enabled: Arc::clone(&session.enabled),
+    })
+}
+
+fn push_progress_event_enabled(
+    session_id: u64,
+    enabled: &AtomicBool,
+    mut event: RuntimeProgressEvent,
+) {
+    if !enabled.load(Ordering::Relaxed) {
+        return;
+    }
     let Ok(mut sessions) = progress_sessions().lock() else {
         return;
     };
     let Some(session) = sessions.get_mut(&session_id) else {
         return;
     };
+    if !session.enabled.load(Ordering::Relaxed) {
+        return;
+    }
+    PROGRESS_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
     if session.events.len() >= MAX_PROGRESS_EVENTS_PER_SESSION {
         if let Some(dropped) = session.events.pop_front() {
             drop_retained_preview(session, dropped.preview_bytes.as_deref());
@@ -2941,7 +3006,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let session_id = pixa_progress_session_create();
         assert_ne!(session_id, 0);
-        let sink = ProgressSessionSink { session_id };
+        let sink = progress_session_sink(session_id).expect("progress session sink");
 
         for index in 0..(MAX_PROGRESS_EVENTS_PER_SESSION + 1) {
             sink.emit(
@@ -2965,6 +3030,26 @@ mod tests {
     }
 
     #[test]
+    fn disabled_progress_session_drops_events_without_queueing() {
+        let _guard = PROGRESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session_id = pixa_progress_session_create_with_enabled(0);
+        assert_ne!(session_id, 0);
+        let sink = progress_session_sink(session_id).expect("progress session sink");
+        sink.emit(RuntimeProgressEvent::new(
+            RuntimeProgressStage::Fetch,
+            "fetch.progress",
+        ));
+
+        let mut out_len = 0_usize;
+        let ptr = pixa_progress_session_drain(session_id, &mut out_len);
+        assert!(!ptr.is_null());
+        assert_eq!(free_progress_drain(ptr, out_len), 0);
+        assert_eq!(pixa_progress_session_free(session_id), 0);
+    }
+
+    #[test]
     fn progress_session_bounds_retained_preview_bytes_without_dropping_events() {
         let _guard = PROGRESS_TEST_LOCK
             .lock()
@@ -2974,7 +3059,7 @@ mod tests {
         const PREVIEW_COUNT: usize = 9;
         let session_id = pixa_progress_session_create();
         assert_ne!(session_id, 0);
-        let sink = ProgressSessionSink { session_id };
+        let sink = progress_session_sink(session_id).expect("progress session sink");
 
         for index in 0..PREVIEW_COUNT {
             sink.emit(
@@ -3036,7 +3121,7 @@ mod tests {
         const PREVIEW_BYTES: usize = 128;
         let session_id = pixa_progress_session_create();
         assert_ne!(session_id, 0);
-        let sink = ProgressSessionSink { session_id };
+        let sink = progress_session_sink(session_id).expect("progress session sink");
         sink.emit(
             RuntimeProgressEvent::new(RuntimeProgressStage::Fetch, "fetch.preview")
                 .with_preview_bytes(vec![7; PREVIEW_BYTES]),
@@ -3071,9 +3156,8 @@ mod tests {
         let owned_handles_before = live_owned_buffer_handles();
         let drained_session_id = pixa_progress_session_create();
         assert_ne!(drained_session_id, 0);
-        let drained_sink = ProgressSessionSink {
-            session_id: drained_session_id,
-        };
+        let drained_sink =
+            progress_session_sink(drained_session_id).expect("progress session sink");
         drained_sink.emit(
             RuntimeProgressEvent::new(RuntimeProgressStage::Fetch, "fetch.preview")
                 .with_preview_bytes(vec![1; 64]),
@@ -3094,13 +3178,12 @@ mod tests {
 
         let freed_session_id = pixa_progress_session_create();
         assert_ne!(freed_session_id, 0);
-        ProgressSessionSink {
-            session_id: freed_session_id,
-        }
-        .emit(
-            RuntimeProgressEvent::new(RuntimeProgressStage::Fetch, "fetch.preview")
-                .with_preview_bytes(vec![3; 48]),
-        );
+        progress_session_sink(freed_session_id)
+            .expect("progress session sink")
+            .emit(
+                RuntimeProgressEvent::new(RuntimeProgressStage::Fetch, "fetch.preview")
+                    .with_preview_bytes(vec![3; 48]),
+            );
         assert_eq!(assert_progress_preview_accounting(freed_session_id), 48);
         assert_eq!(pixa_progress_session_free(freed_session_id), 0);
         assert_eq!(PROGRESS_PREVIEW_BYTES_RETAINED.load(Ordering::Relaxed), 0);
@@ -3117,11 +3200,13 @@ mod tests {
         reset_progress_preview_stats();
         let session_id = pixa_progress_session_create();
         assert_ne!(session_id, 0);
-        ProgressSessionSink { session_id }.emit(
-            RuntimeProgressEvent::new(RuntimeProgressStage::Complete, "complete")
-                .with_bytes(17, Some(17))
-                .with_preview_bytes(vec![9; MAX_PROGRESS_PREVIEW_BYTES_PER_SESSION + 1]),
-        );
+        progress_session_sink(session_id)
+            .expect("progress session sink")
+            .emit(
+                RuntimeProgressEvent::new(RuntimeProgressStage::Complete, "complete")
+                    .with_bytes(17, Some(17))
+                    .with_preview_bytes(vec![9; MAX_PROGRESS_PREVIEW_BYTES_PER_SESSION + 1]),
+            );
 
         let sessions = progress_sessions().lock().expect("progress sessions lock");
         let session = sessions.get(&session_id).expect("progress session");
@@ -3155,7 +3240,7 @@ mod tests {
         let barrier = Arc::new(Barrier::new(3));
         let push_barrier = Arc::clone(&barrier);
         let push_thread = std::thread::spawn(move || {
-            let sink = ProgressSessionSink { session_id };
+            let sink = progress_session_sink(session_id).expect("progress session sink");
             push_barrier.wait();
             for index in 0..2048 {
                 sink.emit(

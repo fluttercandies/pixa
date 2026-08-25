@@ -702,6 +702,131 @@ void main() {
   });
 
   testWidgets(
+    'PixaImage keeps horizontal carousel work active while scrolling',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-horizontal-scroll-');
+      final ScrollController scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+      final Completer<Uint8List> bytes = Completer<Uint8List>();
+      var shouldDefer = false;
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('horizontal-scroll', () => bytes.future),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SizedBox(
+            width: 100,
+            height: 100,
+            child: SingleChildScrollView(
+              controller: scrollController,
+              scrollDirection: Axis.horizontal,
+              physics: _ControlledDeferredLoadingPhysics(
+                shouldDefer: () => shouldDefer,
+                onRecommendation: () {},
+              ),
+              child: Row(
+                children: <Widget>[
+                  SizedBox(
+                    width: 40,
+                    height: 40,
+                    child: PixaImage(
+                      width: 40,
+                      height: 40,
+                      request: request,
+                      placeholder: const PixaPlaceholder.widget(
+                        SizedBox(key: Key('horizontal-placeholder')),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 600),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+
+      final Image initialImage = tester.widget<Image>(find.byType(Image));
+      final PixaProvider provider = initialImage.image as PixaProvider;
+      expect(
+        PaintingBinding.instance.imageCache.statusForKey(provider).pending,
+        isTrue,
+      );
+
+      shouldDefer = true;
+      scrollController.position.isScrollingNotifier.value = true;
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.byKey(const Key('horizontal-placeholder')), findsOneWidget);
+      expect(
+        PaintingBinding.instance.imageCache.statusForKey(provider).pending,
+        isTrue,
+      );
+
+      bytes.complete(_minimalGif());
+      await tester.runAsync(_allowAsyncWork);
+      await _pumpUntil(tester, find.byType(RawImage));
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'PixaImage starts horizontal carousel loads during fast scrolling',
+    (WidgetTester tester) async {
+      await _configure('pixa-widget-horizontal-prefetch-');
+      final ScrollController scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+      final Completer<Uint8List> bytes = Completer<Uint8List>();
+      var sourceLoads = 0;
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.custom('horizontal-prefetch', () {
+          sourceLoads += 1;
+          return bytes.future;
+        }),
+        cachePolicy: const PixaCachePolicy.noStore(),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SizedBox(
+            width: 100,
+            height: 100,
+            child: SingleChildScrollView(
+              controller: scrollController,
+              scrollDirection: Axis.horizontal,
+              physics: _ControlledDeferredLoadingPhysics(
+                shouldDefer: () => true,
+                onRecommendation: () {},
+              ),
+              child: SizedBox(
+                width: 600,
+                height: 40,
+                child: PixaImage(width: 40, height: 40, request: request),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(_allowAsyncWork);
+      await tester.pump();
+
+      expect(sourceLoads, 1);
+      bytes.complete(_minimalGif());
+      await tester.runAsync(_allowAsyncWork);
+      await _pumpUntil(tester, find.byType(RawImage));
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
     'PixaImage suspends pending owned work during deferred scrolling and resumes on activity stop',
     (WidgetTester tester) async {
       final List<PixaEvent> events = <PixaEvent>[];

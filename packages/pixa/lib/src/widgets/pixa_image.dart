@@ -24,6 +24,75 @@ typedef PixaErrorBuilder =
 typedef PixaProgressBuilder =
     Widget Function(BuildContext context, PixaProgress? progress);
 
+/// Returns whether an image should keep its previous frame while its provider
+/// changes. Horizontal carousels reuse item slots during a swipe, so clearing
+/// the old frame exposes the loading placeholder for a frame even when the
+/// next image is already being resolved.
+bool pixaShouldUseGaplessPlayback({
+  required bool requested,
+  required Axis? scrollAxis,
+}) {
+  return requested || scrollAxis == Axis.horizontal;
+}
+
+/// Returns whether a scroll deferral transition needs to rebuild the image.
+///
+/// Once a primary frame is available, or the current provider has already
+/// failed, changing the scroll velocity should not replace the rendered
+/// surface. Rebuilding in those states only adds work to the scrolling frame.
+bool pixaScrollDeferralNeedsRebuild({
+  required bool hasPrimaryFrame,
+  required bool hasFailedProvider,
+}) {
+  return !hasPrimaryFrame && !hasFailedProvider;
+}
+
+/// Returns whether a visibility transition must rebuild the image surface.
+///
+/// An owned controller uses visibility only to coordinate lifecycle and
+/// pending-work cancellation. Its rendered image surface does not change, so
+/// rebuilding it for every item entering or leaving a viewport adds avoidable
+/// work during a fast scroll. External controllers still use visibility to
+/// switch between their active and inactive surfaces.
+bool pixaVisibilityChangeNeedsRebuild({
+  required bool ownsController,
+  required bool visibilityChanged,
+}) {
+  return visibilityChanged && !ownsController;
+}
+
+/// Keeps automatic decode targets stable during small layout animations.
+///
+/// A carousel can change its child height by a few logical pixels on every
+/// scroll tick. Letting those changes enter the request key creates a new
+/// decode/cache entry per tick and briefly exposes the placeholder. A target
+/// is updated only after it moves beyond the hysteresis window.
+PixaTargetSize pixaStabilizeAutomaticTarget({
+  required PixaTargetSize? previous,
+  required PixaTargetSize current,
+}) {
+  if (previous == null) {
+    return current;
+  }
+  if (!_targetDimensionIsStable(previous.width, current.width) ||
+      !_targetDimensionIsStable(previous.height, current.height)) {
+    return current;
+  }
+  return previous;
+}
+
+const double _automaticTargetHysteresis = 0.1;
+
+bool _targetDimensionIsStable(int? previous, int? current) {
+  if (previous == current) {
+    return true;
+  }
+  if (previous == null || current == null || previous <= 0) {
+    return false;
+  }
+  return (previous - current).abs() / previous <= _automaticTargetHysteresis;
+}
+
 /// Placeholder descriptor.
 @immutable
 final class PixaPlaceholder {
@@ -781,8 +850,12 @@ final class _PixaImageState extends State<PixaImage> {
   bool _controllerStateUpdateScheduled = false;
   bool _deferUnresolvedWork = false;
   bool _hasPrimaryFrame = false;
+  PixaTargetSize? _lastAutomaticLayoutTarget;
   PixaProvider? _cachedProvider;
   PixaProvider? _failedProvider;
+  ImageStream? _horizontalPrefetchStream;
+  ImageStreamListener? _horizontalPrefetchListener;
+  PixaProvider? _horizontalPrefetchProvider;
   PixaRequest? _cachedProviderRequest;
   PixaRequestLoadPolicyKey? _cachedProviderLoadPolicy;
   PixaAnimationController? _cachedAnimationController;
@@ -822,6 +895,7 @@ final class _PixaImageState extends State<PixaImage> {
   @override
   void dispose() {
     _unbindScrollDeferral();
+    _unbindHorizontalPrefetch();
     _unbindScrollPosition();
     if (_ownsController) {
       _evictPendingProvider();
@@ -865,6 +939,8 @@ final class _PixaImageState extends State<PixaImage> {
       return _buildInactiveSurface(context);
     }
     final PixaProvider provider = _providerFor(request);
+    final bool isHorizontalScrollable = _isHorizontalScrollable(context);
+    _syncHorizontalPrefetch(context, provider, isHorizontalScrollable);
     if (_shouldDefer(provider)) {
       return _buildDeferredSurface(context, request);
     }
@@ -876,7 +952,10 @@ final class _PixaImageState extends State<PixaImage> {
       fit: widget.fit,
       alignment: widget.focusPoint ?? widget.alignment,
       semanticLabel: widget.semanticLabel,
-      gaplessPlayback: widget.gaplessPlayback,
+      gaplessPlayback: pixaShouldUseGaplessPlayback(
+        requested: widget.gaplessPlayback,
+        scrollAxis: isHorizontalScrollable ? Axis.horizontal : null,
+      ),
       filterQuality: widget.filterQuality,
       frameBuilder:
           (
@@ -1040,6 +1119,7 @@ final class _PixaImageState extends State<PixaImage> {
     if (cached != null && cached == provider) {
       _imageStreamRevision += 1;
     }
+    _scrollDeferRegistration?.setNeedsDeferral(true);
     _hasPrimaryFrame = false;
     _failedProvider = null;
     _cachedProvider = provider;
@@ -1079,6 +1159,7 @@ final class _PixaImageState extends State<PixaImage> {
             const SizedBox.expand(),
       );
     }
+    _scrollDeferRegistration?.setNeedsDeferral(false);
     _hasPrimaryFrame = true;
     if (!_ownsController) {
       _setControllerState(const PixaCompleted());
@@ -1118,6 +1199,7 @@ final class _PixaImageState extends State<PixaImage> {
           );
     if (identical(_cachedProvider, provider)) {
       _failedProvider = provider;
+      _scrollDeferRegistration?.setNeedsDeferral(false);
     }
     if (_publishesFailureState && identical(_cachedProvider, provider)) {
       _setControllerState(PixaFailed(failure));
@@ -1154,9 +1236,15 @@ final class _PixaImageState extends State<PixaImage> {
   ) {
     final PixaTargetSize? target = _layoutTargetSize(context, constraints);
     if (target == null) {
+      _lastAutomaticLayoutTarget = null;
       return widget.request;
     }
-    return _withAutomaticTarget(widget.request, target);
+    final PixaTargetSize stableTarget = pixaStabilizeAutomaticTarget(
+      previous: _lastAutomaticLayoutTarget,
+      current: target,
+    );
+    _lastAutomaticLayoutTarget = stableTarget;
+    return _withAutomaticTarget(widget.request, stableTarget);
   }
 
   PixaRequest _withAutomaticTarget(PixaRequest request, PixaTargetSize target) {
@@ -1333,9 +1421,13 @@ final class _PixaImageState extends State<PixaImage> {
     if (wasActive && !isActive) {
       _evictPendingProvider();
     }
+    final bool visibilityChanged = nextVisibility != _lastObservedVisibility;
     final bool affectsBuild =
         nextGeneration != _lastObservedGeneration ||
-        nextVisibility != _lastObservedVisibility ||
+        pixaVisibilityChangeNeedsRebuild(
+          ownsController: _ownsController,
+          visibilityChanged: visibilityChanged,
+        ) ||
         !_isSameLoadState(_lastObservedState, nextState);
     _lastObservedState = nextState;
     _lastObservedGeneration = nextGeneration;
@@ -1458,10 +1550,68 @@ final class _PixaImageState extends State<PixaImage> {
       return;
     }
     _deferUnresolvedWork = deferred;
-    if (deferred && !_hasPrimaryFrame) {
+    final bool needsRebuild = pixaScrollDeferralNeedsRebuild(
+      hasPrimaryFrame: _hasPrimaryFrame,
+      hasFailedProvider: identical(_failedProvider, _cachedProvider),
+    );
+    if (!needsRebuild) {
+      return;
+    }
+    if (deferred) {
       _evictPendingProvider();
     }
     setState(() {});
+  }
+
+  bool _isHorizontalScrollable(BuildContext context) {
+    return Scrollable.maybeOf(context, axis: Axis.horizontal) != null;
+  }
+
+  void _syncHorizontalPrefetch(
+    BuildContext context,
+    PixaProvider provider,
+    bool isHorizontalScrollable,
+  ) {
+    if (!isHorizontalScrollable) {
+      _unbindHorizontalPrefetch();
+      return;
+    }
+    if (identical(_horizontalPrefetchProvider, provider)) {
+      return;
+    }
+    _unbindHorizontalPrefetch();
+
+    final ImageStream stream = provider.resolve(
+      createLocalImageConfiguration(context),
+    );
+    final ImageStreamListener listener = ImageStreamListener(
+      (ImageInfo _, bool _) => _scheduleHorizontalPrefetchRelease(provider),
+      onError: (Object _, StackTrace? _) =>
+          _scheduleHorizontalPrefetchRelease(provider),
+    );
+    _horizontalPrefetchProvider = provider;
+    _horizontalPrefetchStream = stream;
+    _horizontalPrefetchListener = listener;
+    stream.addListener(listener);
+  }
+
+  void _scheduleHorizontalPrefetchRelease(PixaProvider provider) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && identical(_horizontalPrefetchProvider, provider)) {
+        _unbindHorizontalPrefetch();
+      }
+    });
+  }
+
+  void _unbindHorizontalPrefetch() {
+    final ImageStream? stream = _horizontalPrefetchStream;
+    final ImageStreamListener? listener = _horizontalPrefetchListener;
+    if (stream != null && listener != null) {
+      stream.removeListener(listener);
+    }
+    _horizontalPrefetchStream = null;
+    _horizontalPrefetchListener = null;
+    _horizontalPrefetchProvider = null;
   }
 
   bool _shouldDefer(PixaProvider provider) {

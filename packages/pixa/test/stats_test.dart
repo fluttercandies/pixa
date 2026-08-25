@@ -29,6 +29,10 @@ import 'package:pixa/src/runtime/runtime_memory_cache.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('PixaConfig limits decoded image completions per frame by default', () {
+    expect(const PixaConfig().maxImageCompletionsPerFrame, 4);
+  });
+
   test('PixaCacheStats computes live runtime handles and sessions', () {
     const PixaCacheStats stats = PixaCacheStats(
       memoryEntries: 3,

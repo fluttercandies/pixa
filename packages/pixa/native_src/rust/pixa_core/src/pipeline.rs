@@ -4947,10 +4947,10 @@ fn effective_ttl_ms_from_disk_metadata(
         .as_deref()
         .map(cache_control_directives)
         .unwrap_or_default();
-    if directives.iter().any(|directive| {
-        directive.name.eq_ignore_ascii_case("no-cache")
-            || directive.name.eq_ignore_ascii_case("must-revalidate")
-    }) {
+    if directives
+        .iter()
+        .any(|directive| directive.name.eq_ignore_ascii_case("no-cache"))
+    {
         return Some(0);
     }
     let max_age_seconds = directives
@@ -4988,10 +4988,10 @@ fn effective_ttl_ms(
         .and_then(|metadata| metadata.cache_control.as_deref())
         .map(cache_control_directives)
         .unwrap_or_default();
-    if directives.iter().any(|directive| {
-        directive.name.eq_ignore_ascii_case("no-cache")
-            || directive.name.eq_ignore_ascii_case("must-revalidate")
-    }) {
+    if directives
+        .iter()
+        .any(|directive| directive.name.eq_ignore_ascii_case("no-cache"))
+    {
         return Some(0);
     }
     let max_age_seconds = directives
@@ -6583,6 +6583,26 @@ mod tests {
         };
 
         assert_eq!(effective_ttl_ms(&request, Some(&http)), Some(30_000));
+    }
+
+    #[test]
+    fn must_revalidate_keeps_max_age_fresh_until_expiry() {
+        let request = network_request(
+            "http://127.0.0.1/image.gif".to_string(),
+            "must-revalidate-ttl-test",
+        );
+        let http = HttpCacheMetadata {
+            cache_control: Some("public, max-age=2678400, must-revalidate".to_string()),
+            age: Some("2158957".to_string()),
+            ..Default::default()
+        };
+        let disk = DiskCacheHttpMetadata::from(&http);
+
+        assert_eq!(effective_ttl_ms(&request, Some(&http)), Some(519443000));
+        assert_eq!(
+            effective_ttl_ms_from_disk_metadata(&request, &disk),
+            Some(519443000)
+        );
     }
 
     #[test]

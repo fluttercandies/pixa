@@ -10,11 +10,291 @@ import 'package:pixa/src/runtime/runtime_disk_cache.dart';
 import 'package:pixa/src/runtime/runtime_memory_cache.dart';
 
 void main() {
+  test('pipeline does not create a progress timer without consumers', () async {
+    var periodicTimerCreations = 0;
+    final ZoneSpecification zoneSpecification = ZoneSpecification(
+      createPeriodicTimer:
+          (
+            Zone self,
+            ZoneDelegate parent,
+            Zone zone,
+            Duration duration,
+            void Function(Timer) callback,
+          ) {
+            periodicTimerCreations += 1;
+            return parent.createPeriodicTimer(zone, duration, callback);
+          },
+    );
+
+    await runZoned(() async {
+      final PixaPipeline pipeline = PixaPipeline(cacheRootPath: '');
+      final PixaPipelineLoad load = await pipeline.load(
+        PixaRequest.bytes(
+          _minimalGif(),
+          cachePolicy: const PixaCachePolicy.noStore(),
+        ),
+      );
+      load.dispose();
+    }, zoneSpecification: zoneSpecification);
+
+    expect(periodicTimerCreations, 0);
+  });
+
+  test(
+    'pipeline shares one progress timer across concurrent consumers',
+    () async {
+      final Uint8List bytes = _minimalGif();
+      final HttpServer server = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() => server.close(force: true));
+      final Completer<void> requestsStarted = Completer<void>();
+      var started = 0;
+      unawaited(
+        server.forEach((HttpRequest request) async {
+          started += 1;
+          if (started == 2 && !requestsStarted.isCompleted) {
+            requestsStarted.complete();
+          }
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType('image', 'gif')
+            ..headers.contentLength = bytes.length
+            ..add(bytes.sublist(0, 3));
+          await request.response.flush();
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          request.response
+            ..add(bytes.sublist(3))
+            ..close();
+        }),
+      );
+
+      var progressTimerCreations = 0;
+      final ZoneSpecification zoneSpecification = ZoneSpecification(
+        createPeriodicTimer:
+            (
+              Zone self,
+              ZoneDelegate parent,
+              Zone zone,
+              Duration duration,
+              void Function(Timer) callback,
+            ) {
+              if (duration == const Duration(milliseconds: 50)) {
+                progressTimerCreations += 1;
+              }
+              return parent.createPeriodicTimer(zone, duration, callback);
+            },
+      );
+
+      await runZoned(() async {
+        final PixaPipeline pipeline = PixaPipeline(cacheRootPath: '');
+        final String origin =
+            'http://${InternetAddress.loopbackIPv4.address}:${server.port}';
+        final PixaPipelineHandle first = pipeline.startLoad(
+          PixaRequest.network(
+            '$origin/first.gif',
+            cachePolicy: const PixaCachePolicy.noStore(),
+          ),
+          onProgress: (_) {},
+        );
+        final PixaPipelineHandle second = pipeline.startLoad(
+          PixaRequest.network(
+            '$origin/second.gif',
+            cachePolicy: const PixaCachePolicy.noStore(),
+          ),
+          onProgress: (_) {},
+        );
+        await requestsStarted.future.timeout(const Duration(seconds: 5));
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+
+        expect(progressTimerCreations, 1);
+
+        final List<PixaPipelineLoad> loads = await Future.wait(
+          <Future<PixaPipelineLoad>>[first.future, second.future],
+        );
+        for (final PixaPipelineLoad load in loads) {
+          load.dispose();
+        }
+      }, zoneSpecification: zoneSpecification);
+    },
+  );
+
+  test(
+    'coalesced progress consumers share one timer and both receive events',
+    () async {
+      final Uint8List bytes = _minimalGif();
+      final HttpServer server = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() => server.close(force: true));
+      final Completer<void> requestStarted = Completer<void>();
+      unawaited(
+        server.forEach((HttpRequest request) async {
+          if (!requestStarted.isCompleted) {
+            requestStarted.complete();
+          }
+          try {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentType = ContentType('image', 'gif')
+              ..headers.contentLength = bytes.length
+              ..add(bytes.sublist(0, 3));
+            await request.response.flush();
+            await Future<void>.delayed(const Duration(milliseconds: 200));
+            request.response
+              ..add(bytes.sublist(3))
+              ..close();
+          } on Object {
+            // The request may be cancelled after the first progress chunk.
+          }
+        }),
+      );
+
+      var progressTimerCreations = 0;
+      final ZoneSpecification zoneSpecification = ZoneSpecification(
+        createPeriodicTimer:
+            (
+              Zone self,
+              ZoneDelegate parent,
+              Zone zone,
+              Duration duration,
+              void Function(Timer) callback,
+            ) {
+              if (duration == const Duration(milliseconds: 50)) {
+                progressTimerCreations += 1;
+              }
+              return parent.createPeriodicTimer(zone, duration, callback);
+            },
+      );
+
+      await runZoned(() async {
+        final PixaPipeline pipeline = PixaPipeline(cacheRootPath: '');
+        final PixaRequest request = PixaRequest.network(
+          'http://${InternetAddress.loopbackIPv4.address}:${server.port}/image.gif',
+          cachePolicy: const PixaCachePolicy.noStore(),
+        );
+        final List<PixaProgress> firstProgress = <PixaProgress>[];
+        final List<PixaProgress> secondProgress = <PixaProgress>[];
+        final PixaPipelineHandle first = pipeline.startLoad(
+          request,
+          onProgress: firstProgress.add,
+        );
+        await requestStarted.future.timeout(const Duration(seconds: 5));
+        final PixaPipelineHandle second = pipeline.startLoad(
+          request,
+          onProgress: secondProgress.add,
+        );
+
+        final List<PixaPipelineLoad> loads = await Future.wait(
+          <Future<PixaPipelineLoad>>[first.future, second.future],
+        );
+        for (final PixaPipelineLoad load in loads) {
+          load.dispose();
+        }
+
+        expect(progressTimerCreations, 1);
+        expect(firstProgress, isNotEmpty);
+        expect(secondProgress, isNotEmpty);
+      }, zoneSpecification: zoneSpecification);
+    },
+  );
+
+  test('cancelling the last progress consumer stops the shared timer', () async {
+    final Uint8List bytes = _minimalGif();
+    final HttpServer server = await HttpServer.bind(
+      InternetAddress.loopbackIPv4,
+      0,
+    );
+    addTearDown(() => server.close(force: true));
+    final Completer<void> firstStarted = Completer<void>();
+    final Completer<void> secondStarted = Completer<void>();
+    var requestCount = 0;
+    unawaited(
+      server.forEach((HttpRequest request) async {
+        requestCount += 1;
+        if (requestCount == 1) {
+          firstStarted.complete();
+        } else if (requestCount == 2) {
+          secondStarted.complete();
+        }
+        try {
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType('image', 'gif')
+            ..headers.contentLength = bytes.length
+            ..add(bytes.sublist(0, 3));
+          await request.response.flush();
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          request.response
+            ..add(bytes.sublist(3))
+            ..close();
+        } on Object {
+          // The first request is expected to close when its last consumer cancels.
+        }
+      }),
+    );
+
+    var progressTimerCreations = 0;
+    final ZoneSpecification zoneSpecification = ZoneSpecification(
+      createPeriodicTimer:
+          (
+            Zone self,
+            ZoneDelegate parent,
+            Zone zone,
+            Duration duration,
+            void Function(Timer) callback,
+          ) {
+            if (duration == const Duration(milliseconds: 50)) {
+              progressTimerCreations += 1;
+            }
+            return parent.createPeriodicTimer(zone, duration, callback);
+          },
+    );
+
+    await runZoned(() async {
+      final PixaPipeline pipeline = PixaPipeline(cacheRootPath: '');
+      final String origin =
+          'http://${InternetAddress.loopbackIPv4.address}:${server.port}';
+      final PixaPipelineHandle first = pipeline.startLoad(
+        PixaRequest.network(
+          '$origin/first.gif',
+          cachePolicy: const PixaCachePolicy.noStore(),
+        ),
+        onProgress: (_) {},
+      );
+      await firstStarted.future.timeout(const Duration(seconds: 5));
+      expect(progressTimerCreations, 1);
+      unawaited(
+        first.future.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+      );
+      first.cancel();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      final PixaPipelineHandle second = pipeline.startLoad(
+        PixaRequest.network(
+          '$origin/second.gif',
+          cachePolicy: const PixaCachePolicy.noStore(),
+        ),
+        onProgress: (_) {},
+      );
+      await secondStarted.future.timeout(const Duration(seconds: 5));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(progressTimerCreations, 2);
+
+      final PixaPipelineLoad load = await second.future;
+      load.dispose();
+    }, zoneSpecification: zoneSpecification);
+  });
+
   test(
     'pipeline does not drain runtime progress without listeners or observers',
     () async {
       final PixaPipeline pipeline = PixaPipeline(cacheRootPath: '');
       final int before = pipeline.schedulerStats().runtimeProgressEvents;
+      final int emittedBefore =
+          PixaRuntimeMemoryCache.stats().progressEventsEmitted;
 
       final PixaPipelineLoad load = await pipeline.load(
         PixaRequest.bytes(
@@ -25,6 +305,10 @@ void main() {
       load.dispose();
 
       expect(pipeline.schedulerStats().runtimeProgressEvents, before);
+      expect(
+        PixaRuntimeMemoryCache.stats().progressEventsEmitted,
+        emittedBefore,
+      );
     },
   );
 
