@@ -1,6 +1,6 @@
 name: pixa
 description: Production-oriented Flutter image loading, caching, and pipeline primitives.
-version: 1.0.2
+version: 1.0.3
 repository: https://github.com/fluttercandies/pixa
 resolution: workspace
 

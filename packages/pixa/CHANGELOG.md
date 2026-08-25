@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.3
+
+- Share one lazy progress drain timer across active consumers and stop it when
+  no consumer remains.
+- Avoid disabled progress sink locking and redundant Dart/FFI UTF-8 copies.
+- Stabilize scroll deferral, provider reuse, horizontal carousel playback, and
+  automatic decode targets without changing fit or filter-quality semantics.
+
 ## 1.0.2
 
 - Reduce provider and request churn during semantic-equivalent widget rebuilds.
