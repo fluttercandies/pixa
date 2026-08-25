@@ -20,7 +20,7 @@ Flutter apps, Native Assets, platform cache directories, and Flutter's decoded
 
 ```yaml
 dependencies:
-  pixa: ^1.0.1
+  pixa: ^1.0.2
 ```
 
 Pixa requires Flutter 3.38.1 or later (Dart 3.10.0 or later). Run

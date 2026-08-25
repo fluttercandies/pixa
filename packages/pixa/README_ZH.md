@@ -15,7 +15,7 @@ Pixa 面向原生 Flutter 应用；Web 不在当前 package 目标内。
 
 ```yaml
 dependencies:
-  pixa: ^1.0.1
+  pixa: ^1.0.2
 ```
 
 Pixa 需要 Flutter 3.38.1 或更高版本（Dart 3.10.0 或更高版本）。正常执行

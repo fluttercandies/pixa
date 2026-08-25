@@ -100,7 +100,7 @@ void _detectsCargoCompatibleUpdates() {
 void _enforcesDependencyOnlyReadmeInstall() {
   const String coreInstall = '''
 dependencies:
-  pixa: ^1.0.1
+  pixa: ^1.0.2
 Flutter 3.38.1
 flutter pub get
 Future<void> main() async {

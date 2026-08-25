@@ -1311,28 +1311,28 @@ List<String> pixaReadmeDependencyInstallFailures(Map<String, String> readmes) {
   const Map<String, List<String>> requiredInstallTokens =
       <String, List<String>>{
         'README.md': <String>[
-          'pixa: ^1.0.1',
+          'pixa: ^1.0.2',
           'Flutter 3.38.1',
           'flutter pub get',
           'Future<void> main() async',
           'await Pixa.configure',
         ],
         'README_ZH.md': <String>[
-          'pixa: ^1.0.1',
+          'pixa: ^1.0.2',
           'Flutter 3.38.1',
           'flutter pub get',
           'Future<void> main() async',
           'await Pixa.configure',
         ],
         'packages/pixa/README.md': <String>[
-          'pixa: ^1.0.1',
+          'pixa: ^1.0.2',
           'Flutter 3.38.1',
           'flutter pub get',
           'Future<void> main() async',
           'await Pixa.configure',
         ],
         'packages/pixa/README_ZH.md': <String>[
-          'pixa: ^1.0.1',
+          'pixa: ^1.0.2',
           'Flutter 3.38.1',
           'flutter pub get',
           'Future<void> main() async',

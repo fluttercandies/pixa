@@ -15,7 +15,7 @@ Pixa focuses on native Flutter apps. Web is not part of this package target.
 
 ```yaml
 dependencies:
-  pixa: ^1.0.1
+  pixa: ^1.0.2
 ```
 
 Pixa requires Flutter 3.38.1 or later (Dart 3.10.0 or later). Run

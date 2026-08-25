@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.2
+
+- Reduce provider and request churn during semantic-equivalent widget rebuilds.
+- Skip unobserved runtime progress drains while preserving late progress consumers.
+- Bound progressive preview retention and honor cancellation across processor stages.
+- Validate processor allocation peaks before expensive pixel work begins.
+- Redact URI userinfo credentials from progress, labels, and error surfaces.
+- Keep oversized memory-cache replacements consistent with disk and processed results.
+
 ## 1.0.1
 
 - Preserve intrinsic aspect ratio for `cover`, `contain`, `fitWidth`,
