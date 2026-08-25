@@ -95,7 +95,7 @@ Future<void> _expectHostedRequestTrackerDrains() async {
 }
 
 void _expectHostedPackageLayout(Directory root, Directory temp) {
-  final File coreArchive = File('${temp.path}/archives/pixa-1.0.0.tar.gz');
+  final File coreArchive = File('${temp.path}/archives/pixa-1.0.3.tar.gz');
   _expect(
     coreArchive.existsSync(),
     'Pub should create the exact core publication archive',
@@ -145,7 +145,9 @@ void _expectRuntimeScenario(
     '$id must not bypass hosted resolution with dependency overrides',
   );
   _expect(
-    pubspec.contains('^1.0.0'),
+    pubspec.contains('  pixa: ^1.0.3') ||
+        pubspec.contains('  pixa_fetcher_s3: ^1.0.0') ||
+        pubspec.contains('  pixa_video_frame_mjpeg: ^1.0.0'),
     '$id should resolve version constraints through the hosted server',
   );
   _expect(

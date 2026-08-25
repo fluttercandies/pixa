@@ -98,6 +98,10 @@ const Map<String, List<String>> _requiredCoverage = <String, List<String>>{
   'runtime-only route plan hot path': <String>[
     'runtime_only_route_plan_hot_path',
   ],
+  'runtime boundary': <String>[
+    'runtime_boundary_direct',
+    'runtime_boundary_isolate',
+  ],
   'animated image': <String>['flutter_animated_gif_frames'],
   'runtime ABI overhead': <String>['runtime_small_fnv1a64_32b'],
 };
@@ -121,6 +125,7 @@ const Map<String, String> _smokeEnvironment = <String, String>{
   'PIXA_BENCH_REGION_ITERS': '3',
   'PIXA_BENCH_FORMAT_DECODE_ITERS': '3',
   'PIXA_BENCH_RUNTIME_SMALL_ITERS': '1000',
+  'PIXA_BENCH_RUNTIME_BOUNDARY_ITERS': '12',
   'PIXA_BENCH_RUNTIME_STATS_ITERS': '50',
   'PIXA_BENCH_RUNTIME_PROGRESS_ITERS': '10',
   'PIXA_BENCH_RUNTIME_LARGE_BUFFER_ITERS': '3',

@@ -12,7 +12,7 @@ const Map<String, String> _packagePaths = <String, String>{
 };
 
 const Map<String, String> _publishedVersions = <String, String>{
-  'pixa': '1.0.0',
+  'pixa': '1.0.3',
   'pixa_fetcher_s3': '1.0.0',
   'pixa_video_frame_mjpeg': '1.0.0',
 };
@@ -238,7 +238,29 @@ final class PubDependencySmoke {
           'Pixa pub dependency smoke workspace: ${smokeRoot.path}',
         );
       } else if (smokeRoot.existsSync()) {
-        smokeRoot.deleteSync(recursive: true);
+        try {
+          smokeRoot.deleteSync(recursive: true);
+        } on FileSystemException {
+          // macOS may recreate Finder metadata while the temporary tree is
+          // being removed. Clear those files once, then retry the same simple
+          // recursive delete instead of failing an otherwise passed smoke.
+          for (final FileSystemEntity entry
+              in smokeRoot
+                  .listSync(recursive: true, followLinks: false)
+                  .where(
+                    (FileSystemEntity entry) => entry.path.endsWith(
+                      '${Platform.pathSeparator}.DS_Store',
+                    ),
+                  )
+                  .toList(growable: false)) {
+            if (entry.existsSync()) {
+              entry.deleteSync();
+            }
+          }
+          if (smokeRoot.existsSync()) {
+            smokeRoot.deleteSync(recursive: true);
+          }
+        }
       }
     }
   }
