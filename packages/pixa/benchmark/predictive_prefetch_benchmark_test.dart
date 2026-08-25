@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -12,6 +13,8 @@ import 'package:pixa/pixa_debug.dart';
 import 'package:pixa/pixa_plugins.dart';
 import 'package:pixa/src/image_format_catalog.dart';
 import 'package:pixa/src/request_load_policy.dart';
+import 'package:pixa/src/runtime/runtime_loader.dart';
+import 'package:pixa/src/runtime/runtime_memory_cache.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -480,6 +483,115 @@ void main() {
     expect(avgNs, lessThan(maxAvgNs));
   });
 
+  test('runtime boundary direct versus isolate benchmark', () async {
+    final int iterations = _envInt('PIXA_BENCH_RUNTIME_BOUNDARY_ITERS', 12);
+    final Directory cacheRoot = await Directory.systemTemp.createTemp(
+      'pixa-bench-runtime-boundary-',
+    );
+    addTearDown(() => cacheRoot.delete(recursive: true));
+    final Uint8List bytes = _runtimeBoundaryFixture(
+      targetBytes: _envInt('PIXA_BENCH_RUNTIME_BOUNDARY_BYTES', 256 * 1024),
+    );
+    final PixaRequest request = PixaRequest.bytes(
+      bytes,
+      cachePolicy: const PixaCachePolicy.noStore(),
+    );
+    final Uint8List requestPayload = PixaRuntimeLoader.encodeRequest(request);
+    final PixaRuntimeLoader loader = PixaRuntimeLoader(
+      rootPath: cacheRoot.path,
+    );
+
+    // Warm the native asset and both execution boundaries before sampling.
+    final PixaRuntimeLoadMessage directWarmup = loader.loadPreparedMessage(
+      requestPayload,
+      inlineBytes: bytes,
+    );
+    PixaRuntimeLoadResult.fromMessage(directWarmup).dispose();
+    final _RuntimeBoundaryJob warmupJob = _RuntimeBoundaryJob(
+      rootPath: cacheRoot.path,
+      requestPayload: requestPayload,
+      inlineBytes: bytes,
+    );
+    final PixaRuntimeLoadMessage warmupMessage = await Isolate.run(
+      warmupJob.run,
+    );
+    PixaRuntimeLoadResult.fromMessage(warmupMessage).dispose();
+
+    final _RuntimeBoundaryMeasurement direct = await _measureRuntimeBoundary(
+      iterations: iterations,
+      requestPayload: requestPayload,
+      inlineBytes: bytes,
+      loader: loader,
+      isolate: false,
+    );
+    final _RuntimeBoundaryMeasurement isolate = await _measureRuntimeBoundary(
+      iterations: iterations,
+      requestPayload: requestPayload,
+      inlineBytes: bytes,
+      loader: loader,
+      isolate: true,
+    );
+
+    final String directFailure = _runtimeBoundaryProbe(
+      loader,
+      requestPayload: Uint8List.fromList(<int>[0]),
+    );
+    final String isolateFailure = await Isolate.run(
+      _RuntimeBoundaryProbeJob(
+        rootPath: cacheRoot.path,
+        requestPayload: Uint8List.fromList(<int>[0]),
+      ).run,
+    );
+    expect(isolateFailure, directFailure);
+
+    final PixaRuntimeCancelToken directCancelToken =
+        PixaRuntimeCancelToken.create();
+    directCancelToken.cancel();
+    final String directCancellation = _runtimeBoundaryProbe(
+      loader,
+      requestPayload: requestPayload,
+      inlineBytes: bytes,
+      cancelTokenId: directCancelToken.id,
+    );
+    directCancelToken.dispose();
+    final String isolateCancellation = await Isolate.run(
+      _RuntimeBoundaryProbeJob(
+        rootPath: cacheRoot.path,
+        requestPayload: requestPayload,
+        inlineBytes: bytes,
+        cancel: true,
+      ).run,
+    );
+    expect(isolateCancellation, directCancellation);
+
+    // ignore: avoid_print
+    print(
+      'runtime_boundary_direct,${direct.iterations},${direct.totalUs},'
+      '${direct.avgNs.toStringAsFixed(1)},${requestPayload.length + bytes.length}',
+    );
+    // ignore: avoid_print
+    print(
+      'runtime_boundary_isolate,${isolate.iterations},${isolate.totalUs},'
+      '${isolate.avgNs.toStringAsFixed(1)},${requestPayload.length + bytes.length}',
+    );
+    // ignore: avoid_print
+    print(
+      'runtime_boundary_stats '
+      'direct_p50_ns=${direct.p50Ns} direct_p90_ns=${direct.p90Ns} '
+      'direct_p99_ns=${direct.p99Ns} isolate_p50_ns=${isolate.p50Ns} '
+      'isolate_p90_ns=${isolate.p90Ns} isolate_p99_ns=${isolate.p99Ns} '
+      'direct_input=${direct.inputCopies}/${direct.inputBytesCopied} '
+      'isolate_input=${isolate.inputCopies}/${isolate.inputBytesCopied} '
+      'direct_owned=${direct.ownedCreated}/${direct.ownedFreed} '
+      'isolate_owned=${isolate.ownedCreated}/${isolate.ownedFreed} '
+      'failure=$directFailure cancellation=$directCancellation',
+    );
+    expect(direct.ownedCreated, direct.ownedFreed);
+    expect(isolate.ownedCreated, isolate.ownedFreed);
+    expect(direct.inputCopies, greaterThan(0));
+    expect(isolate.inputCopies, greaterThan(0));
+  });
+
   test('image completion frame gate burst benchmark', () async {
     final int imageCount = _envInt('PIXA_BENCH_COMPLETION_BURST_IMAGES', 12);
     final int frameBudget = _envInt('PIXA_BENCH_COMPLETION_FRAME_BUDGET', 3);
@@ -676,6 +788,166 @@ void main() {
   });
 }
 
+Future<_RuntimeBoundaryMeasurement> _measureRuntimeBoundary({
+  required int iterations,
+  required Uint8List requestPayload,
+  required Uint8List inlineBytes,
+  required PixaRuntimeLoader loader,
+  required bool isolate,
+}) async {
+  final PixaCacheStats before = PixaRuntimeMemoryCache.stats();
+  final List<int> samplesNs = <int>[];
+  var inputCopies = 0;
+  var inputBytesCopied = 0;
+  for (var iteration = 0; iteration < iterations; iteration++) {
+    final Stopwatch stopwatch = Stopwatch()..start();
+    final PixaRuntimeLoadMessage message;
+    if (isolate) {
+      message = await Isolate.run(
+        _RuntimeBoundaryJob(
+          rootPath: loader.rootPath,
+          requestPayload: requestPayload,
+          inlineBytes: inlineBytes,
+        ).run,
+      );
+    } else {
+      message = loader.loadPreparedMessage(
+        requestPayload,
+        inlineBytes: inlineBytes,
+      );
+    }
+    stopwatch.stop();
+    samplesNs.add(stopwatch.elapsedMicroseconds * 1000);
+    inputCopies += message.dartToRuntimeInputCopies;
+    inputBytesCopied += message.dartToRuntimeInputBytesCopied;
+    PixaRuntimeLoadResult.fromMessage(message).dispose();
+  }
+  final PixaCacheStats after = PixaRuntimeMemoryCache.stats();
+  samplesNs.sort();
+  final int totalUs = samplesNs.fold<int>(0, (int sum, int value) {
+    return sum + value ~/ 1000;
+  });
+  final int ownedCreated =
+      after.ownedBufferHandlesCreated - before.ownedBufferHandlesCreated;
+  final int ownedFreed =
+      after.ownedBufferHandlesFreed - before.ownedBufferHandlesFreed;
+  return _RuntimeBoundaryMeasurement(
+    iterations: iterations,
+    totalUs: totalUs,
+    avgNs:
+        samplesNs.fold<int>(0, (int sum, int value) => sum + value) /
+        iterations,
+    p50Ns: _percentileNs(samplesNs, 0.50),
+    p90Ns: _percentileNs(samplesNs, 0.90),
+    p99Ns: _percentileNs(samplesNs, 0.99),
+    inputCopies: inputCopies,
+    inputBytesCopied: inputBytesCopied,
+    ownedCreated: ownedCreated,
+    ownedFreed: ownedFreed,
+  );
+}
+
+int _percentileNs(List<int> sortedSamples, double percentile) {
+  if (sortedSamples.isEmpty) {
+    return 0;
+  }
+  final int index = ((sortedSamples.length - 1) * percentile).round();
+  return sortedSamples[index.clamp(0, sortedSamples.length - 1)];
+}
+
+String _runtimeBoundaryProbe(
+  PixaRuntimeLoader loader, {
+  required Uint8List requestPayload,
+  Uint8List? inlineBytes,
+  int cancelTokenId = 0,
+}) {
+  try {
+    loader.loadPreparedMessage(
+      requestPayload,
+      inlineBytes: inlineBytes,
+      cancelTokenId: cancelTokenId,
+    );
+    return 'success';
+  } on PixaFailure catch (failure) {
+    return '${failure.stage.name}|${failure.retryability.name}';
+  }
+}
+
+final class _RuntimeBoundaryMeasurement {
+  const _RuntimeBoundaryMeasurement({
+    required this.iterations,
+    required this.totalUs,
+    required this.avgNs,
+    required this.p50Ns,
+    required this.p90Ns,
+    required this.p99Ns,
+    required this.inputCopies,
+    required this.inputBytesCopied,
+    required this.ownedCreated,
+    required this.ownedFreed,
+  });
+
+  final int iterations;
+  final int totalUs;
+  final double avgNs;
+  final int p50Ns;
+  final int p90Ns;
+  final int p99Ns;
+  final int inputCopies;
+  final int inputBytesCopied;
+  final int ownedCreated;
+  final int ownedFreed;
+}
+
+final class _RuntimeBoundaryJob {
+  const _RuntimeBoundaryJob({
+    required this.rootPath,
+    required this.requestPayload,
+    required this.inlineBytes,
+  });
+
+  final String rootPath;
+  final Uint8List requestPayload;
+  final Uint8List inlineBytes;
+
+  PixaRuntimeLoadMessage run() {
+    return PixaRuntimeLoader(
+      rootPath: rootPath,
+    ).loadPreparedMessage(requestPayload, inlineBytes: inlineBytes);
+  }
+}
+
+final class _RuntimeBoundaryProbeJob {
+  const _RuntimeBoundaryProbeJob({
+    required this.rootPath,
+    required this.requestPayload,
+    this.inlineBytes,
+    this.cancel = false,
+  });
+
+  final String rootPath;
+  final Uint8List requestPayload;
+  final Uint8List? inlineBytes;
+  final bool cancel;
+
+  String run() {
+    final PixaRuntimeCancelToken? token = cancel
+        ? PixaRuntimeCancelToken.create()
+        : null;
+    token?.cancel();
+    try {
+      return _runtimeBoundaryProbe(
+        PixaRuntimeLoader(rootPath: rootPath),
+        requestPayload: requestPayload,
+        inlineBytes: inlineBytes,
+        cancelTokenId: token?.id ?? 0,
+      );
+    } finally {
+      token?.dispose();
+    }
+  }
+}
+
 Duration _testFrameTimestamp = Duration.zero;
 
 void _pumpFlutterFrame() {
@@ -692,7 +964,13 @@ Future<void> _waitForCompletionGateIdle() async {
     final Map<String, Object?> displayDecoder =
         snapshot['displayDecoder']! as Map<String, Object?>;
     if (displayDecoder['completionQueueDepth'] == 0 &&
+        displayDecoder['completionFrameScheduled'] == false &&
+        displayDecoder['completionsReleasedThisFrame'] == 0) {
+      return;
+    }
+    if (displayDecoder['completionQueueDepth'] == 0 &&
         displayDecoder['completionFrameScheduled'] == false) {
+      _pumpFlutterFrame();
       return;
     }
     await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -754,6 +1032,25 @@ Uint8List _minimalGif() {
     0x00,
     0x3b,
   ]);
+}
+
+Uint8List _runtimeBoundaryFixture({int targetBytes = 256 * 1024}) {
+  final List<int> bytes = _minimalGif().toList()..removeLast();
+  bytes.addAll(<int>[0x21, 0xfe]);
+  final int payloadBytes = (targetBytes - bytes.length - 2).clamp(
+    1,
+    16 * 1024 * 1024,
+  );
+  var remaining = payloadBytes;
+  while (remaining > 0) {
+    final int chunk = remaining.clamp(1, 255);
+    bytes.add(chunk);
+    bytes.addAll(List<int>.filled(chunk, 0x41));
+    remaining -= chunk;
+  }
+  bytes.add(0x00);
+  bytes.add(0x3b);
+  return Uint8List.fromList(bytes);
 }
 
 Uint8List _animatedGif() {

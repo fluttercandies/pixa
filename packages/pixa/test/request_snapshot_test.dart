@@ -111,6 +111,33 @@ void main() {
     expect(() => bytes[0] = 7, throwsUnsupportedError);
   });
 
+  test('copyWith reuses immutable snapshots for unchanged request fields', () {
+    final PixaRequest base = PixaRequest(
+      source: PixaSource.network(Uri.parse('https://images.test/a.png')),
+      headers: const <String, String>{'X-Variant': 'one'},
+      sources: <PixaSource>[
+        PixaSource.network(Uri.parse('https://images.test/fallback.png')),
+      ],
+      processors: const <String>['resize(width=10)'],
+      decoderOptions: const <String, Object?>{
+        'mimeType': 'image/png',
+        'quality': 80,
+      },
+      metadata: const <String, Object?>{'screen': 'gallery'},
+    );
+
+    final PixaRequest copy = base.copyWith(
+      targetSize: const PixaTargetSize(width: 120, height: 80),
+    );
+
+    expect(identical(copy.headers, base.headers), isTrue);
+    expect(identical(copy.headersPolicy, base.headersPolicy), isTrue);
+    expect(identical(copy.sources, base.sources), isTrue);
+    expect(identical(copy.processors, base.processors), isTrue);
+    expect(identical(copy.decoderOptions, base.decoderOptions), isTrue);
+    expect(identical(copy.metadata, base.metadata), isTrue);
+  });
+
   test('deep snapshots reject identity cycles with an actionable error', () {
     final List<Object?> cycle = <Object?>[];
     cycle.add(cycle);

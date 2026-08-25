@@ -1941,6 +1941,11 @@ void main() {
       final Map<String, Object?> cancelledDecoder =
           cancelledSnapshot['displayDecoder']! as Map<String, Object?>;
       expect(cancelledDecoder['completionQueueDepth'], 0);
+      expect(
+        cancelledDecoder['completionFrameScheduled'],
+        isFalse,
+        reason: 'Cancelling the final queued completion must unschedule it.',
+      );
       expect(secondCodec.isDisposed, isTrue);
 
       firstCompleter.removeListener(firstListener);
@@ -2311,7 +2316,14 @@ void main() {
         greaterThan(transientCallbacksBefore),
       );
 
-      _pumpFlutterFrame();
+      _testFrameTimestamp += const Duration(milliseconds: 1);
+      SchedulerBinding.instance.handleBeginFrame(_testFrameTimestamp);
+      expect(
+        SchedulerBinding.instance.transientCallbackCount,
+        lessThanOrEqualTo(transientCallbacksBefore),
+        reason: 'The completion gate must not schedule a second frame.',
+      );
+      SchedulerBinding.instance.handleDrawFrame();
       await Future<void>.delayed(Duration.zero);
 
       final Map<String, Object?> afterFrame = PixaDebugInspector.snapshot()
@@ -2319,8 +2331,91 @@ void main() {
       final Map<String, Object?> afterDisplayDecoder =
           afterFrame['displayDecoder']! as Map<String, Object?>;
       expect(afterDisplayDecoder['completionQueueDepth'], 0);
+      expect(
+        afterDisplayDecoder['completionFrameScheduled'],
+        isFalse,
+        reason: 'A drained completion queue must not schedule another frame.',
+      );
+      expect(
+        SchedulerBinding.instance.transientCallbackCount,
+        lessThanOrEqualTo(transientCallbacksBefore),
+        reason: 'A drained completion queue must not leave an idle callback.',
+      );
       await firstImage.future.timeout(const Duration(seconds: 5));
       await secondImage.future.timeout(const Duration(seconds: 5));
+      final Map<String, Object?> drainedSnapshot = PixaDebugInspector.snapshot()
+          .toJson();
+      final Map<String, Object?> drainedDisplayDecoder =
+          drainedSnapshot['displayDecoder']! as Map<String, Object?>;
+      expect(drainedDisplayDecoder['completionQueueDepth'], 0);
+      expect(drainedDisplayDecoder['completionFrameScheduled'], isFalse);
+    },
+  );
+
+  test(
+    'PixaProvider does not schedule a frame when completion fits the budget',
+    () async {
+      final Directory cacheRoot = await Directory.systemTemp.createTemp(
+        'pixa-provider-completion-idle-',
+      );
+      addTearDown(() => cacheRoot.delete(recursive: true));
+      await Pixa.configure(
+        PixaConfig(
+          cacheRootPath: cacheRoot.path,
+          decodeConcurrency: 1,
+          maxImageCompletionsPerFrame: 4,
+        ),
+      );
+      await _waitForCompletionGateIdle();
+      final int transientCallbacksBefore =
+          SchedulerBinding.instance.transientCallbackCount;
+
+      final PixaProvider provider = PixaProvider(
+        request: PixaRequest(
+          source: PixaSource.custom(
+            'completion-idle',
+            () async => _minimalGif(),
+          ),
+          cachePolicy: const PixaCachePolicy.noStore(),
+        ),
+      );
+      final ImageStreamCompleter completer = provider.loadImage(
+        provider,
+        (
+          ui.ImmutableBuffer buffer, {
+          ui.TargetImageSizeCallback? getTargetSize,
+        }) => ui.instantiateImageCodec(_minimalGif()),
+      );
+      final Completer<ImageInfo> delivered = Completer<ImageInfo>();
+      ImageInfo? deliveredImage;
+      late final ImageStreamListener listener;
+      listener = ImageStreamListener((ImageInfo image, bool synchronousCall) {
+        if (!delivered.isCompleted) {
+          deliveredImage = image;
+          delivered.complete(image);
+        } else {
+          image.dispose();
+        }
+      });
+      addTearDown(() {
+        completer.removeListener(listener);
+        deliveredImage?.dispose();
+      });
+
+      completer.addListener(listener);
+      await delivered.future.timeout(const Duration(seconds: 5));
+      await Future<void>.delayed(Duration.zero);
+
+      final Map<String, Object?> snapshot = PixaDebugInspector.snapshot()
+          .toJson();
+      final Map<String, Object?> displayDecoder =
+          snapshot['displayDecoder']! as Map<String, Object?>;
+      expect(displayDecoder['completionQueueDepth'], 0);
+      expect(displayDecoder['completionFrameScheduled'], isFalse);
+      expect(
+        SchedulerBinding.instance.transientCallbackCount,
+        lessThanOrEqualTo(transientCallbacksBefore),
+      );
     },
   );
 
@@ -3470,7 +3565,13 @@ Future<void> _waitForCompletionGateIdle() async {
     final Map<String, Object?> displayDecoder =
         snapshot['displayDecoder']! as Map<String, Object?>;
     if (displayDecoder['completionQueueDepth'] == 0 &&
+        displayDecoder['completionFrameScheduled'] == false &&
+        displayDecoder['completionsReleasedThisFrame'] == 0) {
+      return;
+    }
+    if (displayDecoder['completionQueueDepth'] == 0 &&
         displayDecoder['completionFrameScheduled'] == false) {
+      _pumpFlutterFrame();
       return;
     }
     await Future<void>.delayed(const Duration(milliseconds: 20));

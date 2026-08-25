@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -853,9 +854,7 @@ final class _PixaImageState extends State<PixaImage> {
   PixaTargetSize? _lastAutomaticLayoutTarget;
   PixaProvider? _cachedProvider;
   PixaProvider? _failedProvider;
-  ImageStream? _horizontalPrefetchStream;
-  ImageStreamListener? _horizontalPrefetchListener;
-  PixaProvider? _horizontalPrefetchProvider;
+  PixaProvider? _horizontalPrefetchedProvider;
   PixaRequest? _cachedProviderRequest;
   PixaRequestLoadPolicyKey? _cachedProviderLoadPolicy;
   PixaAnimationController? _cachedAnimationController;
@@ -895,7 +894,7 @@ final class _PixaImageState extends State<PixaImage> {
   @override
   void dispose() {
     _unbindScrollDeferral();
-    _unbindHorizontalPrefetch();
+    _horizontalPrefetchedProvider = null;
     _unbindScrollPosition();
     if (_ownsController) {
       _evictPendingProvider();
@@ -940,7 +939,7 @@ final class _PixaImageState extends State<PixaImage> {
     }
     final PixaProvider provider = _providerFor(request);
     final bool isHorizontalScrollable = _isHorizontalScrollable(context);
-    _syncHorizontalPrefetch(context, provider, isHorizontalScrollable);
+    _prefetchHorizontalProvider(context, provider, isHorizontalScrollable);
     if (_shouldDefer(provider)) {
       return _buildDeferredSurface(context, request);
     }
@@ -1567,51 +1566,22 @@ final class _PixaImageState extends State<PixaImage> {
     return Scrollable.maybeOf(context, axis: Axis.horizontal) != null;
   }
 
-  void _syncHorizontalPrefetch(
+  void _prefetchHorizontalProvider(
     BuildContext context,
     PixaProvider provider,
     bool isHorizontalScrollable,
   ) {
     if (!isHorizontalScrollable) {
-      _unbindHorizontalPrefetch();
+      _horizontalPrefetchedProvider = null;
       return;
     }
-    if (identical(_horizontalPrefetchProvider, provider)) {
+    if (identical(_horizontalPrefetchedProvider, provider)) {
       return;
     }
-    _unbindHorizontalPrefetch();
-
-    final ImageStream stream = provider.resolve(
-      createLocalImageConfiguration(context),
+    _horizontalPrefetchedProvider = provider;
+    unawaited(
+      precacheImage(provider, context, onError: (Object _, StackTrace? _) {}),
     );
-    final ImageStreamListener listener = ImageStreamListener(
-      (ImageInfo _, bool _) => _scheduleHorizontalPrefetchRelease(provider),
-      onError: (Object _, StackTrace? _) =>
-          _scheduleHorizontalPrefetchRelease(provider),
-    );
-    _horizontalPrefetchProvider = provider;
-    _horizontalPrefetchStream = stream;
-    _horizontalPrefetchListener = listener;
-    stream.addListener(listener);
-  }
-
-  void _scheduleHorizontalPrefetchRelease(PixaProvider provider) {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && identical(_horizontalPrefetchProvider, provider)) {
-        _unbindHorizontalPrefetch();
-      }
-    });
-  }
-
-  void _unbindHorizontalPrefetch() {
-    final ImageStream? stream = _horizontalPrefetchStream;
-    final ImageStreamListener? listener = _horizontalPrefetchListener;
-    if (stream != null && listener != null) {
-      stream.removeListener(listener);
-    }
-    _horizontalPrefetchStream = null;
-    _horizontalPrefetchListener = null;
-    _horizontalPrefetchProvider = null;
   }
 
   bool _shouldDefer(PixaProvider provider) {

@@ -1024,17 +1024,22 @@ final class PixaRequest {
     Map<String, Object?>? metadata,
     PixaRequest? lowRes,
   }) {
-    return PixaRequest(
+    final PixaRequest copy = PixaRequest._(
       source: source ?? this.source,
-      sources: sources ?? this.sources,
-      headers: headers ?? this.headers,
-      headersPolicy: headersPolicy ?? this.headersPolicy,
+      headers: headers == null ? this.headers : _snapshotHeaders(headers),
+      headersPolicy: headersPolicy == null
+          ? this.headersPolicy
+          : headersPolicy._snapshot(),
       cacheNamespace: cacheNamespace ?? this.cacheNamespace,
       targetSize: targetSize ?? this.targetSize,
       scale: scale ?? this.scale,
       fit: fit ?? this.fit,
-      processors: processors ?? this.processors,
-      decoderOptions: decoderOptions ?? this.decoderOptions,
+      processors: processors == null
+          ? this.processors
+          : List<String>.unmodifiable(processors),
+      decoderOptions: decoderOptions == null
+          ? this.decoderOptions
+          : _snapshotObjectMap(decoderOptions, argumentName: 'decoderOptions'),
       pluginExecutionPolicy:
           pluginExecutionPolicy ?? this.pluginExecutionPolicy,
       cachePolicy: cachePolicy ?? this.cachePolicy,
@@ -1042,9 +1047,23 @@ final class PixaRequest {
       retryPolicy: retryPolicy ?? this.retryPolicy,
       limits: limits ?? this.limits,
       redirectPolicy: redirectPolicy ?? this.redirectPolicy,
-      metadata: metadata ?? this.metadata,
+      metadata: metadata == null
+          ? this.metadata
+          : _snapshotObjectMap(metadata, argumentName: 'metadata'),
       lowRes: lowRes ?? this.lowRes,
+      sources: sources == null
+          ? this.sources
+          : List<PixaSource>.unmodifiable(sources),
     );
+    _validateRuntimeRequestValues(
+      scale: copy.scale,
+      targetSize: copy.targetSize,
+      retryPolicy: copy.retryPolicy,
+      limits: copy.limits,
+      pluginExecutionPolicy: copy.pluginExecutionPolicy,
+      cachePolicy: copy.cachePolicy,
+    );
+    return copy;
   }
 
   @override

@@ -24,6 +24,8 @@ use crate::{
 use image::{GenericImageView, ImageEncoder};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -49,6 +51,10 @@ static STALE_REVALIDATES_STARTED: AtomicUsize = AtomicUsize::new(0);
 static STALE_REVALIDATES_COMPLETED: AtomicUsize = AtomicUsize::new(0);
 static STALE_REVALIDATES_FAILED: AtomicUsize = AtomicUsize::new(0);
 static STALE_REVALIDATES_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    static SUPPORTED_IMAGE_VALIDATIONS: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Runtime runtime pipeline configuration.
 #[derive(Clone, Copy, Debug)]
@@ -186,7 +192,7 @@ pub fn load_image_with_cancel_and_progress(
                 progress_sink,
                 RuntimeProgressEvent::new(RuntimeProgressStage::Request, "request.coalesced"),
             );
-            return wait_for_runtime_inflight(inflight, listener, &request, cancel_token.as_ref());
+            return wait_for_runtime_inflight(inflight, listener, cancel_token.as_ref());
         }
 
         let work_cancel = inflight.cancellation.work_token();
@@ -383,7 +389,7 @@ fn load_unprocessed_image_once(
             } else {
                 let cache_ttl_ms = remaining_ttl_ms(entry.expires_ms);
                 let bytes = entry.bytes;
-                validate_cached_image_limits(bytes.as_ref(), request, "decode")?;
+                preflight_cached_image_limits(bytes.as_ref(), request, "decode")?;
                 let prepared = prepare_decodable_image(bytes.clone(), request, progress_sink)?;
                 maybe_write_prepared_final_memory_cache(
                     request,
@@ -443,7 +449,7 @@ fn load_unprocessed_image_once(
                     if request.cache_mode == CacheMode::StaleWhileRevalidate {
                         let http = entry.http.as_ref().clone();
                         let bytes = shared_bytes(entry.bytes);
-                        validate_cached_image_limits(bytes.as_ref(), request, "decode")?;
+                        preflight_cached_image_limits(bytes.as_ref(), request, "decode")?;
                         let prepared =
                             prepare_decodable_image(bytes.clone(), request, progress_sink)?;
                         spawn_stale_revalidate(root, request);
@@ -478,7 +484,7 @@ fn load_unprocessed_image_once(
                     let cache_ttl_ms = remaining_disk_ttl_ms(entry.expires_ms);
                     let http = entry.http.as_ref().clone();
                     let bytes = shared_bytes(entry.bytes);
-                    validate_cached_image_limits(bytes.as_ref(), request, "decode")?;
+                    preflight_cached_image_limits(bytes.as_ref(), request, "decode")?;
                     let prepared = prepare_decodable_image(bytes.clone(), request, progress_sink)?;
                     if request.cache_mode.write_memory() {
                         memory_cache()
@@ -565,7 +571,7 @@ fn load_unprocessed_image_once(
             RuntimeError::new("cache", true, "received 304 without stale cache entry")
         })?;
         let stale_bytes = shared_bytes(stale_entry.bytes);
-        validate_cached_image_limits(stale_bytes.as_ref(), request, "decode")?;
+        preflight_cached_image_limits(stale_bytes.as_ref(), request, "decode")?;
         let prepared = prepare_decodable_image(stale_bytes.clone(), request, progress_sink)?;
         let merged_metadata = merge_http_metadata(&stale_entry.http, fetched.http_cache_metadata);
         let effective_ttl_ms = effective_ttl_ms_from_disk_metadata(request, &merged_metadata);
@@ -739,7 +745,7 @@ fn load_processed_image_once(
                 let cache_ttl_ms = remaining_ttl_ms(entry.expires_ms);
                 let bytes = entry.bytes;
                 validate_processed_cache_hit(bytes.as_ref(), request)?;
-                validate_cached_image_limits(bytes.as_ref(), request, "processor")?;
+                preflight_cached_image_limits(bytes.as_ref(), request, "processor")?;
                 let prepared = prepare_decodable_image(bytes.clone(), request, progress_sink)?;
                 emit_progress(
                     progress_sink,
@@ -775,7 +781,7 @@ fn load_processed_image_once(
                     let http = entry.http.as_ref().clone();
                     let bytes = shared_bytes(entry.bytes);
                     validate_processed_cache_hit(bytes.as_ref(), request)?;
-                    validate_cached_image_limits(bytes.as_ref(), request, "processor")?;
+                    preflight_cached_image_limits(bytes.as_ref(), request, "processor")?;
                     let prepared = prepare_decodable_image(bytes.clone(), request, progress_sink)?;
                     if request.cache_mode.write_memory() {
                         memory_cache()
@@ -1271,7 +1277,6 @@ fn runtime_inflight_entry(
 fn wait_for_runtime_inflight(
     inflight: Arc<RuntimeInflightLoad>,
     _listener: Arc<RuntimeInflightListener>,
-    request: &RuntimeRequest,
     cancel_token: Option<&RuntimeCancelToken>,
 ) -> RuntimeResult<LoadOutcome> {
     if let Some(token) = cancel_token {
@@ -1283,9 +1288,7 @@ fn wait_for_runtime_inflight(
         .map_err(|_| RuntimeError::new("scheduler", true, "runtime inflight state poisoned"))?;
     loop {
         if let Some(result) = state.clone() {
-            let outcome = result?;
-            validate_decodable_image(&outcome.bytes, request, None)?;
-            return Ok(outcome);
+            return result;
         }
         ensure_not_cancelled(cancel_token)?;
         state = inflight
@@ -1971,7 +1974,8 @@ fn read_prepared_final_memory_cache(
     let cache_ttl_ms = remaining_ttl_ms(entry.expires_ms);
     let bytes = entry.bytes;
     validate_processed_cache_hit(bytes.as_ref(), request)?;
-    validate_cached_image_limits(bytes.as_ref(), request, "decode")?;
+    preflight_cached_image_limits(bytes.as_ref(), request, "decode")?;
+    validate_supported_image(bytes.as_ref(), &request.limits)?;
     emit_progress(
         progress_sink,
         RuntimeProgressEvent::new(
@@ -2013,7 +2017,8 @@ fn read_prepared_final_disk_cache(
             let http = entry.http.as_ref().clone();
             let bytes = shared_bytes(entry.bytes);
             validate_processed_cache_hit(bytes.as_ref(), request)?;
-            validate_cached_image_limits(bytes.as_ref(), request, "decode")?;
+            preflight_cached_image_limits(bytes.as_ref(), request, "decode")?;
+            validate_supported_image(bytes.as_ref(), &request.limits)?;
             if request.cache_mode.write_memory() {
                 memory_cache()
                     .lock()
@@ -5171,6 +5176,8 @@ fn prepare_decodable_image(
 }
 
 fn validate_supported_image(bytes: &[u8], limits: &RuntimeLimits) -> RuntimeResult<()> {
+    #[cfg(test)]
+    SUPPORTED_IMAGE_VALIDATIONS.with(|count| count.set(count.get() + 1));
     validate_encoded_byte_limit(bytes, limits.max_encoded_bytes, "decode")?;
     if !looks_like_supported_image(bytes) {
         return Err(RuntimeError::new(
@@ -5187,7 +5194,7 @@ fn validate_supported_image(bytes: &[u8], limits: &RuntimeLimits) -> RuntimeResu
     Ok(())
 }
 
-fn validate_cached_image_limits(
+fn preflight_cached_image_limits(
     bytes: &[u8],
     request: &RuntimeRequest,
     stage: &'static str,
@@ -5195,7 +5202,12 @@ fn validate_cached_image_limits(
     validate_encoded_byte_limit(bytes, request.limits.max_encoded_bytes, stage)?;
     let format = select_runtime_image_format(bytes, stage, "cached image")?;
     let _ = preflight_decoded_dimensions(format, bytes, stage, request.limits.max_decoded_pixels)?;
-    validate_supported_image(bytes, &request.limits)
+    // `prepare_decodable_image` performs the full signature and animation
+    // validation after this preflight. Direct-return cache readers do the same
+    // validation explicitly before handing bytes to Flutter. Keeping this
+    // helper focused on the extra dimension guard avoids repeating format
+    // sniffing and animation parsing on cache hits.
+    Ok(())
 }
 
 fn validate_encoded_byte_limit(
@@ -5807,6 +5819,51 @@ mod tests {
         );
 
         assert_eq!(sink.names(), vec!["cache.memory.skippedOversized"]);
+    }
+
+    #[test]
+    fn cached_image_preflight_does_not_repeat_full_validation() {
+        SUPPORTED_IMAGE_VALIDATIONS.with(|count| count.set(0));
+        let request = bytes_request(RuntimeLimits::default());
+        let bytes = minimal_png(2, 2);
+
+        preflight_cached_image_limits(&bytes, &request, "decode")
+            .expect("cached image preflight should succeed");
+        assert_eq!(
+            SUPPORTED_IMAGE_VALIDATIONS.with(Cell::get),
+            0,
+            "cache preflight must not repeat the full supported-image validation"
+        );
+
+        prepare_decodable_image(shared_bytes(bytes), &request, None)
+            .expect("decode preparation should perform full validation");
+        assert_eq!(SUPPORTED_IMAGE_VALIDATIONS.with(Cell::get), 1,);
+    }
+
+    #[test]
+    fn coalesced_waiter_reuses_leader_validation() {
+        SUPPORTED_IMAGE_VALIDATIONS.with(|count| count.set(0));
+        let inflight = Arc::new(RuntimeInflightLoad::new());
+        *inflight
+            .state
+            .lock()
+            .expect("test inflight state lock should not be poisoned") = Some(Ok(LoadOutcome {
+            bytes: shared_bytes(minimal_png(2, 2)),
+            cache_status: CacheStatus::Miss,
+            source_label: "test".to_string(),
+            cacheable: false,
+            cache_ttl_ms: None,
+            http_cache_metadata: None,
+        }));
+        let listener = inflight.cancellation.subscribe(None);
+
+        wait_for_runtime_inflight(inflight, listener, None)
+            .expect("coalesced waiter should reuse the published outcome");
+        assert_eq!(
+            SUPPORTED_IMAGE_VALIDATIONS.with(Cell::get),
+            0,
+            "coalesced waiters must not repeat leader validation"
+        );
     }
 
     struct CancelOnNamedProgressSink {

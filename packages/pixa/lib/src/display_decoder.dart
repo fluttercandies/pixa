@@ -118,18 +118,19 @@ final class PixaDisplayDecoder {
     try {
       final PixaDisplayPipelineLoad pipelineLoad = await startLoad();
       pipeline = pipelineLoad.pipeline;
-      load = pipelineLoad.load;
+      final PixaPipelineLoad loaded = pipelineLoad.load;
+      load = loaded;
       final PixaImageFormatCatalog formatCatalog = PixaImageFormatCatalog(
         registry: pipeline.registry,
       );
-      final PixaPipelineBytesLease formatBytes = load.retainBorrowedBytes();
+      final PixaPipelineBytesLease formatBytes = loaded.retainBorrowedBytes();
       try {
         decodeBackend = _effectiveBackendForPayload(
           backend,
           request,
           formatBytes.bytes,
-          outputMimeType: load.mimeType,
-          requestId: load.requestId,
+          outputMimeType: loaded.mimeType,
+          requestId: loaded.requestId,
           formatCatalog: formatCatalog,
         );
       } finally {
@@ -137,8 +138,8 @@ final class PixaDisplayDecoder {
       }
       _emit(
         pipeline,
-        PixaEvent(
-          requestId: load.requestId,
+        () => PixaEvent(
+          requestId: loaded.requestId,
           stage: PixaStage.decode,
           name: 'decode.queued',
           request: request,
@@ -155,7 +156,7 @@ final class PixaDisplayDecoder {
       );
       if (isCancelled()) {
         throw PixaFailure(
-          requestId: load.requestId,
+          requestId: loaded.requestId,
           stage: PixaStage.cancel,
           safeMessage: 'Pixa decode was cancelled before start.',
           retryability: PixaRetryability.notRetryable,
@@ -164,8 +165,8 @@ final class PixaDisplayDecoder {
       decodeClock = Stopwatch()..start();
       _emit(
         pipeline,
-        PixaEvent(
-          requestId: load.requestId,
+        () => PixaEvent(
+          requestId: loaded.requestId,
           stage: PixaStage.decode,
           name: 'decode.start',
           request: request,
@@ -179,17 +180,17 @@ final class PixaDisplayDecoder {
       );
       final ui.Codec codec = await decodeBackend.decode(
         request: request,
-        load: load,
+        load: loaded,
         engineDecode: engineDecode,
       );
       _emit(
         pipeline,
-        PixaEvent(
-          requestId: load.requestId,
+        () => PixaEvent(
+          requestId: loaded.requestId,
           stage: PixaStage.decode,
           name: 'decode.complete',
           request: request,
-          durationMicros: decodeClock.elapsedMicroseconds,
+          durationMicros: decodeClock!.elapsedMicroseconds,
           attributes: _attributes(decodeBackend),
         ),
       );
@@ -1164,7 +1165,7 @@ void _emitFailure(
 ) {
   _emit(
     pipeline,
-    PixaEvent(
+    () => PixaEvent(
       requestId: load.requestId,
       stage: PixaStage.decode,
       name: 'decode.failure',
@@ -1176,7 +1177,11 @@ void _emitFailure(
   );
 }
 
-void _emit(PixaPipeline pipeline, PixaEvent event) {
+void _emit(PixaPipeline pipeline, PixaEvent Function() buildEvent) {
+  if (pipeline.observers.isEmpty) {
+    return;
+  }
+  final PixaEvent event = buildEvent();
   for (final PixaObserver observer in pipeline.observers) {
     try {
       observer.onPixaEvent(event);
@@ -1318,6 +1323,7 @@ final class _ImageCompletionGate {
       LinkedHashSet<_QueuedImageCompletion>();
   Timer? _frameFallbackTimer;
   int? _frameCallbackId;
+  Duration? _lastFrameTimestamp;
   var _releasedThisFrame = 0;
   var _frameScheduled = false;
 
@@ -1337,12 +1343,18 @@ final class _ImageCompletionGate {
     if (isCancelled()) {
       return SynchronousFuture<bool>(false);
     }
+    final Duration frameTimestamp =
+        SchedulerBinding.instance.currentSystemFrameTimeStamp;
+    if (_lastFrameTimestamp != frameTimestamp) {
+      _lastFrameTimestamp = frameTimestamp;
+      _releasedThisFrame = 0;
+    }
     final int frameBudget = maxPerFrame.clamp(1, 256).toInt();
-    _scheduleFrameReset();
     if (_queue.isEmpty && _releasedThisFrame < frameBudget) {
       _releasedThisFrame++;
       return SynchronousFuture<bool>(true);
     }
+    _scheduleFrameReset();
     final _QueuedImageCompletion queued = _QueuedImageCompletion(
       maxPerFrame: frameBudget,
     );
@@ -1351,6 +1363,9 @@ final class _ImageCompletionGate {
       cancelled.then((_) {
         if (_queue.remove(queued)) {
           queued.complete(false);
+          if (_queue.isEmpty) {
+            _cancelScheduledFrameIfIdle();
+          }
         }
       }),
     );
@@ -1383,6 +1398,7 @@ final class _ImageCompletionGate {
       return;
     }
     _frameScheduled = false;
+    _lastFrameTimestamp = SchedulerBinding.instance.currentSystemFrameTimeStamp;
     final int? frameCallbackId = _frameCallbackId;
     if (frameCallbackId != null) {
       SchedulerBinding.instance.cancelFrameCallbackWithId(frameCallbackId);
@@ -1392,9 +1408,24 @@ final class _ImageCompletionGate {
     _frameFallbackTimer = null;
     _releasedThisFrame = 0;
     _pump();
-    if (_queue.isNotEmpty || _releasedThisFrame > 0) {
+    if (_queue.isNotEmpty) {
       _scheduleFrameReset();
     }
+  }
+
+  void _cancelScheduledFrameIfIdle() {
+    if (!_frameScheduled || _queue.isNotEmpty) {
+      return;
+    }
+    _frameScheduled = false;
+    final int? frameCallbackId = _frameCallbackId;
+    if (frameCallbackId != null) {
+      SchedulerBinding.instance.cancelFrameCallbackWithId(frameCallbackId);
+      _frameCallbackId = null;
+    }
+    _frameFallbackTimer?.cancel();
+    _frameFallbackTimer = null;
+    _releasedThisFrame = 0;
   }
 
   void _pump() {

@@ -147,7 +147,7 @@ final class PixaPipeline {
       _registerPromotionAlias(existing, promotionAlias);
       _promoteQueuedInflight(existing, request);
       _emit(
-        PixaEvent(
+        () => PixaEvent(
           requestId: requestId,
           stage: PixaStage.request,
           name: 'scheduler.coalesced',
@@ -190,7 +190,7 @@ final class PixaPipeline {
     _registerPromotionAlias(inflight, promotionAlias);
     _totalQueued++;
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: requestId,
         stage: PixaStage.request,
         name: 'request.start',
@@ -198,7 +198,7 @@ final class PixaPipeline {
       ),
     );
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: requestId,
         stage: PixaStage.request,
         name: 'scheduler.queued',
@@ -298,7 +298,7 @@ final class PixaPipeline {
       _activeRuntimeLoads++;
       _totalStarted++;
       _emit(
-        PixaEvent(
+        () => PixaEvent(
           requestId: inflight.rootRequestId,
           stage: PixaStage.request,
           name: 'scheduler.start',
@@ -341,7 +341,7 @@ final class PixaPipeline {
       retryability: PixaRetryability.notRetryable,
     );
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: requestId,
         stage: PixaStage.request,
         name: 'scheduler.backpressureReject',
@@ -355,7 +355,7 @@ final class PixaPipeline {
       ),
     );
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: requestId,
         stage: PixaStage.request,
         name: 'request.failure',
@@ -388,7 +388,7 @@ final class PixaPipeline {
     );
     inflight.listeners.clear();
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: inflight.rootRequestId,
         stage: PixaStage.cancel,
         name: 'scheduler.backpressureDrop',
@@ -418,7 +418,7 @@ final class PixaPipeline {
       _forgetProgressState(listener.requestId);
       _totalCancelled++;
       _emit(
-        PixaEvent(
+        () => PixaEvent(
           requestId: listener.requestId,
           stage: PixaStage.cancel,
           name: 'request.cancel',
@@ -491,7 +491,7 @@ final class PixaPipeline {
           _forgetProgressState(listener.requestId);
           _totalCompleted++;
           _emit(
-            PixaEvent(
+            () => PixaEvent(
               requestId: listener.requestId,
               stage: PixaStage.complete,
               name: 'request.complete',
@@ -505,7 +505,7 @@ final class PixaPipeline {
       }
     } on _RuntimeLoadReleased {
       _emit(
-        PixaEvent(
+        () => PixaEvent(
           requestId: inflight.rootRequestId,
           stage: PixaStage.cancel,
           name: 'request.released',
@@ -530,7 +530,7 @@ final class PixaPipeline {
         _forgetProgressState(listener.requestId);
         _totalFailed++;
         _emit(
-          PixaEvent(
+          () => PixaEvent(
             requestId: listener.requestId,
             stage: scoped.stage,
             name: 'request.failure',
@@ -712,7 +712,7 @@ final class PixaPipeline {
           PixaRuntimeMemoryCache.readProcessed(request.cacheKey);
       if (memoryBuffer != null) {
         _emit(
-          PixaEvent(
+          () => PixaEvent(
             requestId: inflight.rootRequestId,
             stage: PixaStage.cacheLookup,
             name: 'cache.$eventPrefix.memory.hit',
@@ -746,7 +746,7 @@ final class PixaPipeline {
           }
         }
         _emit(
-          PixaEvent(
+          () => PixaEvent(
             requestId: inflight.rootRequestId,
             stage: PixaStage.cacheLookup,
             name: 'cache.$eventPrefix.disk.hit',
@@ -770,7 +770,7 @@ final class PixaPipeline {
     _InflightCancellationSignal(inflight).throwIfCancellationRequested();
     final int startedAtMicros = _clock.elapsedMicroseconds;
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: inflight.rootRequestId,
         stage: PixaStage.decode,
         name: 'plugin.decoder.start',
@@ -802,7 +802,7 @@ final class PixaPipeline {
             );
             listener.emitProgress(scoped);
             _emit(
-              PixaEvent(
+              () => PixaEvent(
                 requestId: listener.requestId,
                 stage: scoped.stage,
                 name: 'plugin.decoder.progress',
@@ -822,7 +822,7 @@ final class PixaPipeline {
         execution,
       );
       _emit(
-        PixaEvent(
+        () => PixaEvent(
           requestId: inflight.rootRequestId,
           stage: PixaStage.decode,
           name: 'plugin.decoder.complete',
@@ -860,7 +860,7 @@ final class PixaPipeline {
     _InflightCancellationSignal(inflight).throwIfCancellationRequested();
     final int startedAtMicros = _clock.elapsedMicroseconds;
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: inflight.rootRequestId,
         stage: PixaStage.process,
         name: 'plugin.processor.start',
@@ -892,7 +892,7 @@ final class PixaPipeline {
             );
             listener.emitProgress(scoped);
             _emit(
-              PixaEvent(
+              () => PixaEvent(
                 requestId: listener.requestId,
                 stage: scoped.stage,
                 name: 'plugin.processor.progress',
@@ -916,7 +916,7 @@ final class PixaPipeline {
         ),
       );
       _emit(
-        PixaEvent(
+        () => PixaEvent(
           requestId: inflight.rootRequestId,
           stage: PixaStage.process,
           name: 'plugin.processor.complete',
@@ -983,7 +983,7 @@ final class PixaPipeline {
         );
       }
       _emit(
-        PixaEvent(
+        () => PixaEvent(
           requestId: inflight.rootRequestId,
           stage: PixaStage.cacheWrite,
           name: 'cache.$eventPrefix.memory.write',
@@ -1009,7 +1009,7 @@ final class PixaPipeline {
         );
       }
       _emit(
-        PixaEvent(
+        () => PixaEvent(
           requestId: inflight.rootRequestId,
           stage: PixaStage.cacheWrite,
           name: 'cache.$eventPrefix.disk.write',
@@ -1049,7 +1049,7 @@ final class PixaPipeline {
     final PixaRequest request = runtimeRequest ?? inflight.request;
     final int runtimeStartedAtMicros = _clock.elapsedMicroseconds;
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: inflight.rootRequestId,
         stage: PixaStage.fetch,
         name: 'runtime.load.start',
@@ -1064,7 +1064,7 @@ final class PixaPipeline {
     final bool skippedInlineBytes = _shouldSkipInlineBytes(request);
     if (skippedInlineBytes) {
       _emit(
-        PixaEvent(
+        () => PixaEvent(
           requestId: inflight.rootRequestId,
           stage: PixaStage.cacheLookup,
           name: 'inline.bytes.skippedForCacheHit',
@@ -1111,7 +1111,7 @@ final class PixaPipeline {
     int startedAtMicros,
   ) {
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: inflight.rootRequestId,
         stage: PixaStage.complete,
         name: 'runtime.load.complete',
@@ -1175,7 +1175,7 @@ final class PixaPipeline {
     if (drain.droppedEvents > 0) {
       _runtimeProgressEventsDropped += drain.droppedEvents;
       _emit(
-        PixaEvent(
+        () => PixaEvent(
           requestId: inflight.rootRequestId,
           stage: PixaStage.fetch,
           name: 'runtime.progress.dropped',
@@ -1206,7 +1206,7 @@ final class PixaPipeline {
         listener.emitProgress(progress);
         _runtimeProgressEvents++;
         _emit(
-          PixaEvent(
+          () => PixaEvent(
             requestId: listener.requestId,
             stage: stage,
             name: event.name,
@@ -1323,7 +1323,7 @@ final class PixaPipeline {
     inflight.listeners.remove(listener);
     _syncRuntimeProgressTimer(inflight);
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: listener.requestId,
         stage: PixaStage.cancel,
         name: 'request.cancel',
@@ -1341,7 +1341,7 @@ final class PixaPipeline {
       _markDequeued(inflight);
       _removeInflight(inflight);
       _emit(
-        PixaEvent(
+        () => PixaEvent(
           requestId: inflight.rootRequestId,
           stage: PixaStage.cancel,
           name: 'scheduler.cancelQueued',
@@ -1356,7 +1356,7 @@ final class PixaPipeline {
       inflight.notifyCancelled();
       inflight.runtimeCancelToken?.cancel();
       _emit(
-        PixaEvent(
+        () => PixaEvent(
           requestId: inflight.rootRequestId,
           stage: PixaStage.cancel,
           name: 'runtime.cancel',
@@ -1441,7 +1441,7 @@ final class PixaPipeline {
     inflight.effectivePriority = request.priority;
     _queue.updatePriority(inflight, request.priority);
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: inflight.rootRequestId,
         stage: PixaStage.request,
         name: 'scheduler.priorityPromoted',
@@ -1499,7 +1499,7 @@ final class PixaPipeline {
       throw StateError('Failed to clear Pixa cache namespace "$namespace".');
     }
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: 0,
         stage: PixaStage.cacheLookup,
         name: 'cache.namespace.clear',
@@ -1518,7 +1518,7 @@ final class PixaPipeline {
       throw StateError('Failed to clear Pixa encoded cache.');
     }
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: 0,
         stage: PixaStage.cacheLookup,
         name: 'cache.clear',
@@ -1539,7 +1539,7 @@ final class PixaPipeline {
       );
     }
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: 0,
         stage: PixaStage.cacheLookup,
         name: 'cache.entry.evict',
@@ -1559,7 +1559,7 @@ final class PixaPipeline {
       throw StateError('Failed to clear Pixa encoded memory cache.');
     }
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: 0,
         stage: PixaStage.cacheLookup,
         name: 'cache.memory.clear',
@@ -1573,7 +1573,7 @@ final class PixaPipeline {
       throw StateError('Failed to trim Pixa encoded memory cache.');
     }
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: 0,
         stage: PixaStage.cacheLookup,
         name: 'cache.memory.trim',
@@ -1586,7 +1586,7 @@ final class PixaPipeline {
   PixaCacheStats cacheStats() {
     final PixaCacheStats stats = PixaRuntimeMemoryCache.stats();
     _emit(
-      PixaEvent(
+      () => PixaEvent(
         requestId: 0,
         stage: PixaStage.cacheLookup,
         name: 'cache.stats',
@@ -1618,7 +1618,7 @@ final class PixaPipeline {
       }
       if (emitSelection) {
         _emit(
-          PixaEvent(
+          () => PixaEvent(
             requestId: requestId,
             stage: PixaStage.cacheLookup,
             name: 'request.sourceSelectedFromCache',
@@ -1764,7 +1764,7 @@ final class PixaPipeline {
     return _withPlatformCallSlot(descriptor, () async {
       _InflightCancellationSignal(inflight).throwIfCancellationRequested();
       _emit(
-        PixaEvent(
+        () => PixaEvent(
           requestId: inflight.rootRequestId,
           stage: PixaStage.fetch,
           name: 'plugin.fetch.start',
@@ -1790,7 +1790,7 @@ final class PixaPipeline {
               );
               listener.emitProgress(scoped);
               _emit(
-                PixaEvent(
+                () => PixaEvent(
                   requestId: listener.requestId,
                   stage: scoped.stage,
                   name: 'plugin.fetch.progress',
@@ -1821,7 +1821,7 @@ final class PixaPipeline {
             );
         _validatePluginFetcherPayload(inflight, request, descriptor, payload);
         _emit(
-          PixaEvent(
+          () => PixaEvent(
             requestId: inflight.rootRequestId,
             stage: PixaStage.fetch,
             name: 'plugin.fetch.complete',
@@ -2039,7 +2039,13 @@ final class PixaPipeline {
     return attributes;
   }
 
-  void _emit(PixaEvent event) {
+  void _emit(PixaEvent Function() buildEvent) {
+    // Event snapshots redact and copy request data; keep that off the default
+    // gallery path when no observer is installed.
+    if (observers.isEmpty) {
+      return;
+    }
+    final PixaEvent event = buildEvent();
     if (!_shouldEmit(event)) {
       _observerEventsDroppedBySampling++;
       return;
