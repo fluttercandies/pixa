@@ -145,7 +145,7 @@ jobs:
           dart pub get
           dart run melos bootstrap
       - name: Restore checked-in lockfile after SDK resolution
-        run: git restore --source=HEAD -- pubspec.lock examples/pixa_gallery/pubspec.lock
+        run: git restore --source=HEAD -- pubspec.lock examples/pixa_gallery/pubspec.lock packages/pixa/native_src/rust/Cargo.lock
       - name: Self-test benchmark evidence verifier
         run: dart run tool/pixa_benchmark_report_self_test.dart
       - name: Capture full benchmark baseline
@@ -157,6 +157,8 @@ jobs:
           --require-git-commit=$GIT_SHA
         env:
           GIT_SHA: ${{ github.sha }}
+      - name: Restore checked-in lockfiles before current benchmark
+        run: git restore --source=HEAD -- pubspec.lock examples/pixa_gallery/pubspec.lock packages/pixa/native_src/rust/Cargo.lock
       - name: Capture and validate full benchmark current run
         run: >-
           dart run tool/pixa_benchmark_report.dart

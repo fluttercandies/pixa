@@ -11,6 +11,7 @@ Future<void> main() async {
   _usesCleanPublishCandidates(plan);
   _configuresEveryDartdocWarningAsAnError();
   _pinsCiActionsAndTracksRustStable();
+  _requiresAwaitedEngineDecodeLifetime();
   stdout.writeln('Pixa release preflight self-test passed.');
 }
 
@@ -352,6 +353,14 @@ void _pinsCiActionsAndTracksRustStable() {
     workflow.contains('examples/pixa_gallery/pubspec.lock'),
     'benchmark CI must restore the gallery lockfile after workspace resolution',
   );
+  _expect(
+    workflow.contains('packages/pixa/native_src/rust/Cargo.lock'),
+    'benchmark CI must restore the Rust lockfile after benchmark commands',
+  );
+  _expect(
+    workflow.contains('Restore checked-in lockfiles before current benchmark'),
+    'benchmark CI must reset tracked lockfiles between baseline and current runs',
+  );
   for (final String benchmarkToken in <String>[
     'benchmark-evidence:',
     '--capture-only',
@@ -365,6 +374,16 @@ void _pinsCiActionsAndTracksRustStable() {
       'CI full benchmark evidence is missing $benchmarkToken',
     );
   }
+}
+
+void _requiresAwaitedEngineDecodeLifetime() {
+  final String source = File(
+    'packages/pixa/lib/src/display_decoder.dart',
+  ).readAsStringSync();
+  _expect(
+    source.contains('return await engineDecode('),
+    'engine decode inside try/finally must await completion before releasing bytes',
+  );
 }
 
 void _expectThrows(void Function() action, String messagePart) {

@@ -803,7 +803,7 @@ final class _EngineDisplayDecoderBackend implements _DisplayDecoderBackend {
       final ui.ImmutableBuffer buffer = await ui.ImmutableBuffer.fromUint8List(
         encodedBytes.bytes,
       );
-      return engineDecode(
+      return await engineDecode(
         buffer,
         getTargetSize: (int intrinsicWidth, int intrinsicHeight) {
           final ui.TargetImageSize target = _resolveDecodeTarget(
