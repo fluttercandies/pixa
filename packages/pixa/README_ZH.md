@@ -15,7 +15,7 @@ Pixa 面向原生 Flutter 应用；Web 不在当前 package 目标内。
 
 ```yaml
 dependencies:
-  pixa: ^1.0.2
+  pixa: ^1.0.4
 ```
 
 Pixa 需要 Flutter 3.38.1 或更高版本（Dart 3.10.0 或更高版本）。正常执行
@@ -155,6 +155,10 @@ Pixa 与 Flutter decoded `ImageCache` 协作，不替代它。完整缓存层级
 - Rust encoded disk cache
 - processed variant cache
 - Flutter decoded `ImageCache`
+
+`Pixa.precache` 只借用 Flutter 的 `precacheImage` 管理 decoded 层，实际加载仍
+经过 Pixa runtime pipeline，因此 encoded memory、encoded disk 和 in-flight 合并
+继续生效；随后使用语义相同的可见 provider 时会复用预热的 decoded completer。
 
 `PixaCachePolicy` 控制 encoded cache 行为：
 

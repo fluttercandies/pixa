@@ -15,7 +15,7 @@ Pixa focuses on native Flutter apps. Web is not part of this package target.
 
 ```yaml
 dependencies:
-  pixa: ^1.0.2
+  pixa: ^1.0.4
 ```
 
 Pixa requires Flutter 3.38.1 or later (Dart 3.10.0 or later). Run
@@ -162,6 +162,12 @@ The cache stack is:
 - Rust encoded disk cache
 - processed variant cache
 - Flutter decoded `ImageCache`
+
+`Pixa.precache` and decoded prewarm use Flutter's `precacheImage` only for the
+decoded layer. The provider still loads through Pixa's runtime pipeline, so
+encoded memory, encoded disk, and in-flight coalescing remain active. A later
+visible provider with the same request identity reuses the warmed decoded
+completer.
 
 `PixaCachePolicy` controls encoded cache behavior:
 

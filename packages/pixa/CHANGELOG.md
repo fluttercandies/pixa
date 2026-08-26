@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.4
+
+- Reuse the visible Flutter decoded `ImageCache` completer after decoded
+  prewarm without changing the request's encoded cache policy.
+- Keep decoded predictive prefetch dedupe policy-safe while preserving the
+  allocation-free encoded prefetch hot path.
+
 ## 1.0.3
 
 - Share one lazy progress drain timer across active consumers and stop it when

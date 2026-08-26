@@ -14,7 +14,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('Pixa exposes the package version used for plugin compatibility', () {
-    expect(Pixa.version, '1.0.3');
+    expect(Pixa.version, '1.0.4');
   });
 
   test(
@@ -36,7 +36,7 @@ void main() {
           isA<StateError>().having(
             (StateError error) => error.message,
             'message',
-            contains('1.0.3'),
+            contains('1.0.4'),
           ),
         ),
       );

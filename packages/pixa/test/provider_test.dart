@@ -12,6 +12,7 @@ import 'package:pixa/pixa_plugins.dart';
 import 'package:pixa/pixa_debug.dart';
 import 'package:pixa/pixa.dart';
 import 'package:pixa/src/image_format.dart';
+import 'package:pixa/src/pipeline.dart';
 
 const PixaVersionConstraint _compatiblePixa1 = PixaVersionConstraint(
   minimumInclusive: '1.0.0',
@@ -3185,6 +3186,48 @@ void main() {
     expect(loaderCalls, 1);
     expect(imageCache.containsKey(first), isTrue);
   });
+
+  testWidgets(
+    'decoded prewarm reuses the visible provider ImageCache completer',
+    (WidgetTester tester) async {
+      final ImageCache imageCache = PaintingBinding.instance.imageCache;
+      imageCache.clear();
+      imageCache.clearLiveImages();
+      addTearDown(() {
+        imageCache.clear();
+        imageCache.clearLiveImages();
+      });
+
+      final PixaRequest request = PixaRequest(
+        source: PixaSource.network(
+          Uri.parse('https://images.example.test/decoded-prewarm-identity'),
+        ),
+      );
+      final ui.Image image =
+          await tester.runAsync(() => createTestImage(width: 1, height: 1)) ??
+          (throw StateError('Failed to create test image.'));
+      addTearDown(image.dispose);
+      final PixaProvider prewarm = PixaProvider(
+        request: pixaDecodedPrewarmRequest(request),
+      );
+      final PixaProvider visible = PixaProvider(request: request);
+      final ImageStreamCompleter prewarmCompleter = imageCache.putIfAbsent(
+        prewarm,
+        () => OneFrameImageStreamCompleter(
+          Future<ImageInfo>.value(ImageInfo(image: image.clone())),
+        ),
+      )!;
+      final ImageStreamCompleter visibleCompleter = imageCache.putIfAbsent(
+        visible,
+        () => throw StateError(
+          'decoded prewarm should reuse the visible ImageCache key',
+        ),
+      )!;
+
+      expect(visibleCompleter, same(prewarmCompleter));
+      expect(prewarm, equals(visible));
+    },
+  );
 
   test('PixaProvider key isolates request execution policies', () {
     final PixaRequest base = PixaRequest(

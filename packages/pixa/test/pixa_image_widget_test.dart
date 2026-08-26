@@ -2216,6 +2216,39 @@ void main() {
     await tester.pump();
   });
 
+  testWidgets('PixaImage preserves request fit during automatic targeting', (
+    WidgetTester tester,
+  ) async {
+    await _configure('pixa-widget-request-fit-');
+    final Completer<Uint8List> bytes = Completer<Uint8List>();
+    final PixaRequest request = PixaRequest(
+      source: PixaSource.custom('request-fit', () => bytes.future),
+      fit: BoxFit.cover,
+      cachePolicy: const PixaCachePolicy.noStore(),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MediaQuery(
+          data: const MediaQueryData(devicePixelRatio: 2),
+          child: SizedBox(
+            width: 80,
+            height: 40,
+            child: PixaImage(request: request),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final Image image = tester.widget<Image>(find.byType(Image).first);
+    final PixaProvider provider = image.image as PixaProvider;
+    expect(provider.request.fit, BoxFit.cover);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
   testWidgets('PixaImage preserves explicit request target size', (
     WidgetTester tester,
   ) async {

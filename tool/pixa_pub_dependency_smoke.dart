@@ -12,7 +12,7 @@ const Map<String, String> _packagePaths = <String, String>{
 };
 
 const Map<String, String> _publishedVersions = <String, String>{
-  'pixa': '1.0.3',
+  'pixa': '1.0.4',
   'pixa_fetcher_s3': '1.0.0',
   'pixa_video_frame_mjpeg': '1.0.0',
 };

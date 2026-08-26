@@ -48,28 +48,22 @@ void main() {
     );
   });
 
-  test('decoded prewarm target avoids encoded memory writes', () {
-    final PixaRequest request = PixaRequest.network(
-      'https://images.example.test/a.jpg',
-    );
+  test(
+    'decoded prewarm preserves encoded cache policy and lowers priority',
+    () {
+      for (final PixaCacheMode mode in PixaCacheMode.values) {
+        final PixaRequest request = PixaRequest.network(
+          'https://images.example.test/a.jpg',
+          priority: PixaPriority.immediate,
+          cachePolicy: PixaCachePolicy(mode: mode),
+        );
+        final PixaRequest prewarm = pixaDecodedPrewarmRequest(request);
 
-    final PixaRequest prewarm = pixaDecodedPrewarmRequest(request);
-
-    expect(prewarm.priority, PixaPriority.low);
-    expect(prewarm.cachePolicy.mode, PixaCacheMode.diskOnly);
-  });
-
-  test('decoded prewarm preserves explicit no-store policy', () {
-    final PixaRequest request = PixaRequest.network(
-      'https://images.example.test/a.jpg',
-      cachePolicy: const PixaCachePolicy.noStore(),
-    );
-
-    final PixaRequest prewarm = pixaDecodedPrewarmRequest(request);
-
-    expect(prewarm.priority, PixaPriority.low);
-    expect(prewarm.cachePolicy.mode, PixaCacheMode.noStore);
-  });
+        expect(prewarm.priority, PixaPriority.low, reason: mode.name);
+        expect(prewarm.cachePolicy, request.cachePolicy, reason: mode.name);
+      }
+    },
+  );
 
   test('decoded prewarm preserves visible decoded identity inputs', () {
     final PixaRequest request = PixaRequest.network(

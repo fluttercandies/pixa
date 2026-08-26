@@ -2465,20 +2465,11 @@ PixaRequest pixaEncodedPrefetchRequest(
 
 /// Returns the request used for Flutter decoded prewarm.
 PixaRequest pixaDecodedPrewarmRequest(PixaRequest request) {
-  final PixaCacheMode mode = switch (request.cachePolicy.mode) {
-    PixaCacheMode.noStore => PixaCacheMode.noStore,
-    PixaCacheMode.memoryOnly => PixaCacheMode.noStore,
-    PixaCacheMode.cacheOnly => PixaCacheMode.cacheOnly,
-    PixaCacheMode.networkOnly => PixaCacheMode.noStore,
-    PixaCacheMode.refresh => PixaCacheMode.noStore,
-    PixaCacheMode.diskOnly ||
-    PixaCacheMode.memoryAndDisk ||
-    PixaCacheMode.staleWhileRevalidate => PixaCacheMode.diskOnly,
-  };
-  return request.copyWith(
-    priority: PixaPriority.low,
-    cachePolicy: request.cachePolicy.copyWith(mode: mode),
-  );
+  // Keep the cache policy in the decoded provider identity. Flutter's
+  // ImageCache must be able to reuse the completer warmed by precacheImage
+  // for the subsequent visible provider; changing the policy here would
+  // create a different PixaRequestLoadPolicyKey and force a second decode.
+  return request.copyWith(priority: PixaPriority.low);
 }
 
 PixaCacheKey _pinKeyFor(PixaRequest request) {

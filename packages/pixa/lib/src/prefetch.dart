@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 
 import 'pixa.dart';
 import 'request.dart';
+import 'request_load_policy.dart';
 
 /// Builds a request for an item index.
 typedef PixaIndexedRequestBuilder = PixaRequest? Function(int index);
@@ -106,9 +107,9 @@ final class PixaPredictivePrefetcher {
   final int recentCapacity;
 
   final PixaPrefetchRunner? _runPrefetch;
-  final Set<String> _inFlight = <String>{};
-  final Set<String> _pendingKeys = <String>{};
-  final LinkedHashSet<String> _recent = LinkedHashSet<String>();
+  final Set<Object> _inFlight = <Object>{};
+  final Set<Object> _pendingKeys = <Object>{};
+  final LinkedHashSet<Object> _recent = LinkedHashSet<Object>();
   final ListQueue<_QueuedPrefetch> _pending = ListQueue<_QueuedPrefetch>();
   int _active = 0;
   int _generation = 0;
@@ -281,7 +282,7 @@ final class PixaPredictivePrefetcher {
     final Set<int> retainedIndexes = <int>{
       for (final _QueuedPrefetch work in retained) work.index,
     };
-    final Set<String> scheduled = <String>{
+    final Set<Object> scheduled = <Object>{
       for (final _QueuedPrefetch work in retained) work.key,
     };
     final List<_PlannedPrefetch> requests = <_PlannedPrefetch>[];
@@ -293,7 +294,7 @@ final class PixaPredictivePrefetcher {
       if (request == null) {
         continue;
       }
-      final String key = _dedupeKeyFor(request, target);
+      final Object key = _dedupeKeyFor(request, target);
       if (_inFlight.contains(key) ||
           _pendingKeys.contains(key) ||
           _recent.contains(key) ||
@@ -439,7 +440,7 @@ final class PixaPredictivePrefetcher {
     return Pixa.prefetch(request, target: target, context: context);
   }
 
-  void _remember(String key) {
+  void _remember(Object key) {
     if (recentCapacity == 0) {
       return;
     }
@@ -452,13 +453,36 @@ final class PixaPredictivePrefetcher {
     }
   }
 
-  String _dedupeKeyFor(PixaRequest request, PixaPrefetchTarget target) {
+  Object _dedupeKeyFor(PixaRequest request, PixaPrefetchTarget target) {
     return switch (target) {
       PixaPrefetchTarget.diskOnly ||
       PixaPrefetchTarget.encodedMemory => request.encodedCacheKey.value,
-      PixaPrefetchTarget.decodedPrewarm => request.cacheKey.value,
+      PixaPrefetchTarget.decodedPrewarm => _DecodedPrefetchDedupeKey(
+        cacheKey: request.cacheKey.value,
+        loadPolicy: PixaRequestLoadPolicyKey.fromRequest(request),
+      ),
     };
   }
+}
+
+final class _DecodedPrefetchDedupeKey {
+  const _DecodedPrefetchDedupeKey({
+    required this.cacheKey,
+    required this.loadPolicy,
+  });
+
+  final String cacheKey;
+  final PixaRequestLoadPolicyKey loadPolicy;
+
+  @override
+  bool operator ==(Object other) {
+    return other is _DecodedPrefetchDedupeKey &&
+        other.cacheKey == cacheKey &&
+        other.loadPolicy == loadPolicy;
+  }
+
+  @override
+  int get hashCode => Object.hash(cacheKey, loadPolicy);
 }
 
 final class _QueuedPrefetch {
@@ -474,7 +498,7 @@ final class _QueuedPrefetch {
 
   final int index;
   final PixaRequest request;
-  final String key;
+  final Object key;
   final PixaPrefetchTarget target;
   final BuildContext? context;
   int generation;
@@ -490,7 +514,7 @@ final class _PlannedPrefetch {
 
   final int index;
   final PixaRequest request;
-  final String key;
+  final Object key;
 }
 
 final class _PrefetchViewport {

@@ -448,6 +448,75 @@ void main() {
 
     expect(startedWidths, <int?>[100, 500]);
   });
+
+  test('decoded predictive prewarm keeps distinct load policies', () async {
+    final List<PixaCacheMode> startedModes = <PixaCacheMode>[];
+    final PixaPredictivePrefetcher prefetcher = PixaPredictivePrefetcher(
+      requestBuilder: (int index) {
+        if (index == 0) {
+          return null;
+        }
+        return PixaRequest.network(
+          'https://images.example.test/policy-shared.jpg',
+          cachePolicy: PixaCachePolicy(
+            mode: index == 1
+                ? PixaCacheMode.cacheOnly
+                : PixaCacheMode.networkOnly,
+          ),
+        );
+      },
+      forwardItemCount: 2,
+      backwardItemCount: 0,
+      maxConcurrent: 8,
+      target: PixaPrefetchTarget.decodedPrewarm,
+      runPrefetch: (PixaRequest request, {required PixaPrefetchTarget target}) {
+        startedModes.add(request.cachePolicy.mode);
+        return Future<void>.value();
+      },
+    );
+
+    await prefetcher.prefetchAround(
+      firstVisibleIndex: 0,
+      lastVisibleIndex: 0,
+      itemCount: 3,
+    );
+
+    expect(startedModes, <PixaCacheMode>[
+      PixaCacheMode.cacheOnly,
+      PixaCacheMode.networkOnly,
+    ]);
+  });
+
+  test('decoded predictive prewarm dedupes equivalent load policies', () async {
+    var started = 0;
+    final PixaPredictivePrefetcher prefetcher = PixaPredictivePrefetcher(
+      requestBuilder: (int index) {
+        if (index == 0) {
+          return null;
+        }
+        return PixaRequest.network(
+          'https://images.example.test/equivalent-policy.jpg',
+          cachePolicy: const PixaCachePolicy(mode: PixaCacheMode.memoryOnly),
+        );
+      },
+      forwardItemCount: 2,
+      backwardItemCount: 0,
+      maxConcurrent: 8,
+      target: PixaPrefetchTarget.decodedPrewarm,
+      runPrefetch: (PixaRequest request, {required PixaPrefetchTarget target}) {
+        started += 1;
+        return Future<void>.value();
+      },
+    );
+
+    await prefetcher.prefetchAround(
+      firstVisibleIndex: 0,
+      lastVisibleIndex: 0,
+      itemCount: 3,
+    );
+
+    expect(started, 1);
+  });
 }
 
 PixaRequest? _requestForIndex(int index) {

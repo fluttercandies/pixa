@@ -20,7 +20,7 @@ Flutter apps, Native Assets, platform cache directories, and Flutter's decoded
 
 ```yaml
 dependencies:
-  pixa: ^1.0.2
+  pixa: ^1.0.4
 ```
 
 Pixa requires Flutter 3.38.1 or later (Dart 3.10.0 or later). Run
@@ -104,6 +104,9 @@ Image(
 - Shared in-flight work so repeated requests do not repeat source loading.
 - Encoded memory cache, encoded disk cache, processed variant cache, and
   Flutter decoded `ImageCache` cooperation.
+- `Pixa.precache` uses Flutter's `precacheImage` for decoded cache management,
+  while the provider still runs through Pixa's runtime pipeline and its
+  encoded memory, disk, and in-flight layers.
 - Retry, progress, cancellation, timeouts, resource limits, and typed failures.
 - Runtime image processors and large-image tile planning.
 - Redacted diagnostics through `PixaDebugSnapshot.toDiagnosticString()` and

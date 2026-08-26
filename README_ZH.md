@@ -18,7 +18,7 @@ Web 不在当前支持矩阵内。Pixa 针对原生 Flutter 应用、Native Asse
 
 ```yaml
 dependencies:
-  pixa: ^1.0.2
+  pixa: ^1.0.4
 ```
 
 Pixa 需要 Flutter 3.38.1 或更高版本（Dart 3.10.0 或更高版本）。正常执行
@@ -100,6 +100,9 @@ Image(
 - in-flight 合并，重复请求不会重复执行源加载。
 - encoded memory cache、encoded disk cache、processed variant cache，并与
   Flutter decoded `ImageCache` 协作。
+- `Pixa.precache` 只借用 Flutter 的 `precacheImage` 管理 decoded 层，实际加载仍
+  经过 Pixa runtime pipeline，因此 encoded memory、encoded disk 和 in-flight 合并
+  继续生效。
 - retry、progress、cancellation、timeout、resource limits 和 typed failure。
 - runtime image processor 和大图 tile planning。
 - 通过 `PixaDebugSnapshot.toDiagnosticString()` 和 `PixaLogObserver` 输出脱敏诊断。
